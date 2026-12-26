@@ -561,6 +561,7 @@ fn audit_host(extra: impl Fn(&Path) -> String) -> (TempDir, HostConfig, PathBuf)
     let dir = tempdir().unwrap();
     let app = dir.path().join("prawn");
     fs::create_dir_all(app.join("deploy")).unwrap();
+    fs::create_dir_all(app.join(".git")).unwrap();
     fs::write(
         app.join("deploy/watch.sh"),
         "#!/bin/sh\nwhile true; do\n  git fetch -q origin main\n  git reset -q --hard origin/main\n  vanityctl restart prawn\n  sleep 60\ndone\n",
@@ -571,7 +572,8 @@ fn audit_host(extra: impl Fn(&Path) -> String) -> (TempDir, HostConfig, PathBuf)
     fs::write(
         &paths.config,
         format!(
-            "version: 1\nservices:\n  prawn:\n    type: process\n    directory: {app}\n    command: ./server\n{extra}",
+            "version: 1\nservices:\n  aaa-home:\n    type: process\n    directory: {root}\n    command: ./model\n  prawn:\n    type: process\n    directory: {app}\n    command: ./server\n{extra}",
+            root = dir.path().display(),
             app = app.display(),
             extra = extra(&app)
         ),
@@ -623,6 +625,35 @@ fn flags_a_launch_agent_that_runs_a_deploy_loop() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
         matches!(&found[0].host, DeployerHost::Launchd { label, .. } if label == "com.prawn.autodeploy")
+    );
+}
+
+#[test]
+fn attributes_an_unnamed_loop_to_the_checkout_that_holds_it() {
+    let (dir, config, agents) = audit_host(|_| String::new());
+    let script = dir.path().join("prawn/deploy/pull.sh");
+    fs::write(
+        &script,
+        "git pull -q && launchctl kickstart -k gui/501/dev.vanityctl.prawn\n",
+    )
+    .unwrap();
+    fs::write(
+        agents.join("com.prawn.pull.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.prawn.pull</string>
+<key>ProgramArguments</key><array><string>{}</string></array>
+</dict></plist>"#,
+            script.display()
+        ),
+    )
+    .unwrap();
+    let found = find_hand_rolled_deployers(&config, &agents);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].target, "prawn",
+        "not the home-wide `aaa-home` service"
     );
 }
 
