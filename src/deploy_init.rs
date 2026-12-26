@@ -15,6 +15,7 @@ use serde_yaml::{Mapping, Value};
 use crate::{
     HostConfig,
     config::{ConfigPaths, expand_path, parse_duration, validate_service},
+    deploy::remote_commit,
     deploy_audit::find_hand_rolled_deployers,
     model::{DeployConfig, DeployRestart, DeployTrigger, GitSource, Service, ServiceType},
     runner::SharedRunner,
@@ -146,7 +147,14 @@ impl DeployInit {
             );
         }
 
-        let remote_commit = self.remote_commit(&request.repo, &request.branch)?;
+        let checkout = Some(directory.as_path()).filter(|d| d.join(".git").exists());
+        let remote_commit = remote_commit(&self.runner, &request.repo, &request.branch, checkout)
+            .with_context(|| {
+            format!(
+                "cannot read {} from {}; check the URL and this host's Git credentials",
+                request.branch, request.repo
+            )
+        })?;
         let mut warnings = Vec::new();
         let checkout = self.inspect_checkout(&directory, &request.repo, &mut warnings)?;
         warnings.extend(bind_mounts_inside(service, &directory));
@@ -202,29 +210,6 @@ impl DeployInit {
         result.backup_file = Some(self.write(&config_file, &original, document, name, block)?);
         result.action = "written";
         Ok(result)
-    }
-
-    fn remote_commit(&self, repo: &str, branch: &str) -> Result<String> {
-        let output = self
-            .runner
-            .run(
-                "git",
-                &[
-                    "ls-remote".into(),
-                    repo.into(),
-                    format!("refs/heads/{branch}"),
-                ],
-                None,
-            )
-            .with_context(|| {
-                format!("cannot reach {repo}; check the URL and this host's Git credentials")
-            })?;
-        output
-            .stdout
-            .split_whitespace()
-            .next()
-            .map(str::to_owned)
-            .with_context(|| format!("{repo} has no branch {branch:?}"))
     }
 
     fn git(&self, directory: &Path, args: &[&str]) -> Result<String> {

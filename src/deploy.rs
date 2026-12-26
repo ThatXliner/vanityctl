@@ -4,7 +4,7 @@ use std::{
     io::Write,
     path::Path,
     sync::{Arc, Mutex as StdMutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +17,7 @@ use crate::{
     backend::Backend,
     config::{ConfigPaths, expand_path},
     model::{DeployRestart, DeployTrigger, DeploymentRecord, Service},
-    runner::SharedRunner,
+    runner::{CommandOutput, SharedRunner},
     state::StateStore,
 };
 
@@ -51,21 +51,18 @@ impl DeployCoordinator {
             .source
             .as_ref()
             .context("service has no Git source")?;
-        let output = self.runner.run(
-            "git",
-            &[
-                "ls-remote".into(),
-                source.repo.clone(),
-                format!("refs/heads/{}", source.branch),
-            ],
-            None,
-        )?;
-        output
-            .stdout
-            .split_whitespace()
-            .next()
-            .map(str::to_owned)
-            .context("remote branch did not return a commit")
+        // Inside the checkout, Git uses that repository's credential settings.
+        let checkout = service
+            .directory
+            .as_deref()
+            .and_then(|d| expand_path(d).ok())
+            .filter(|d| d.join(".git").exists());
+        remote_commit(
+            &self.runner,
+            &source.repo,
+            &source.branch,
+            checkout.as_deref(),
+        )
     }
 
     pub async fn deploy(
@@ -196,7 +193,7 @@ impl DeployCoordinator {
             if let Some(parent) = directory.parent() {
                 fs::create_dir_all(parent)?;
             }
-            run_logged(
+            run_logged_within(
                 &self.runner,
                 log,
                 "git",
@@ -208,14 +205,16 @@ impl DeployCoordinator {
                     directory.display().to_string(),
                 ],
                 None,
+                TRANSFER_TIMEOUT,
             )?;
         }
-        run_logged(
+        run_logged_within(
             &self.runner,
             log,
             "git",
             &["fetch".into(), "origin".into(), source.branch.clone()],
             Some(&directory),
+            TRANSFER_TIMEOUT,
         )?;
         run_logged(
             &self.runner,
@@ -385,6 +384,35 @@ fn hash_tree(root: &Path, path: &Path, hasher: &mut Sha256) {
     }
 }
 
+/// Time allowed for `git ls-remote`, which only lists refs.
+pub const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time allowed for `git clone` and `git fetch`.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+pub fn remote_commit(
+    runner: &SharedRunner,
+    repo: &str,
+    branch: &str,
+    checkout: Option<&Path>,
+) -> Result<String> {
+    let output = runner.run_with_timeout(
+        "git",
+        &[
+            "ls-remote".into(),
+            repo.into(),
+            format!("refs/heads/{branch}"),
+        ],
+        checkout,
+        LS_REMOTE_TIMEOUT,
+    )?;
+    output
+        .stdout
+        .split_whitespace()
+        .next()
+        .map(str::to_owned)
+        .with_context(|| format!("{repo} has no branch {branch:?}"))
+}
+
 fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
@@ -406,6 +434,23 @@ fn run_logged(
 ) -> Result<()> {
     write_log(log, format!("$ {program} {}", args.join(" ")))?;
     let output = runner.run(program, args, cwd)?;
+    log_output(log, &output)
+}
+
+fn run_logged_within(
+    runner: &SharedRunner,
+    log: &Arc<StdMutex<fs::File>>,
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<()> {
+    write_log(log, format!("$ {program} {}", args.join(" ")))?;
+    let output = runner.run_with_timeout(program, args, cwd, timeout)?;
+    log_output(log, &output)
+}
+
+fn log_output(log: &Arc<StdMutex<fs::File>>, output: &CommandOutput) -> Result<()> {
     if !output.stdout.is_empty() {
         write!(log.lock().unwrap(), "{}", output.stdout)?;
     }
