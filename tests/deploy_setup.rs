@@ -242,6 +242,65 @@ fn warns_about_untracked_data_inside_a_clean_checkout() {
 }
 
 #[test]
+fn allows_tracked_schema_files_in_db_folders() {
+    let host = Host::new(
+        GAME,
+        &[("db/schema.rb", "schema"), ("src/data/items.ts", "x")],
+    );
+    git(host.root(), &["clone", "-q", &host.url, "checkout"]);
+    host.init()
+        .run(&host.request("game", Some(DeployRestart::Never)), false)
+        .unwrap();
+}
+
+#[test]
+fn refuses_commits_that_are_not_on_origin() {
+    let host = Host::new(GAME, &[("README", "hi")]);
+    git(host.root(), &["clone", "-q", &host.url, "checkout"]);
+    let checkout = host.root().join("checkout");
+    fs::write(checkout.join("hotfix"), "x").unwrap();
+    git(&checkout, &["add", "-A"]);
+    git(
+        &checkout,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "hotfix",
+        ],
+    );
+    let error = host
+        .init()
+        .run(&host.request("game", Some(DeployRestart::Never)), false)
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("not on origin"), "{error:#}");
+}
+
+#[test]
+fn execute_keeps_the_registry_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = Host::new(GAME, &[("README", "hi")]);
+    fs::set_permissions(&host.paths.config, fs::Permissions::from_mode(0o600)).unwrap();
+    let result = host
+        .init()
+        .run(&host.request("game", Some(DeployRestart::Never)), true)
+        .unwrap();
+    for path in [host.paths.config.clone(), result.backup_file.unwrap()] {
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{}",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn one_checkout_per_service() {
     let host = Host::new(
         &format!(
@@ -310,10 +369,43 @@ fn deploy_restart_config_is_validated() {
         load("    type: docker\n    image: x\n    directory: /tmp/x\n    source: { type: git, repo: r }\n    deploy: { restart: always }\n")
             .is_err()
     );
-    assert!(load("    type: docker\n    image: x\n    source: { type: git, repo: r }\n").is_err());
+    assert!(
+        load(&format!(
+            "{process}    deploy: {{ restart: {{ when-changed: [.] }} }}\n"
+        ))
+        .is_err()
+    );
+    assert!(
+        load(&format!(
+            "{process}    deploy: {{ restart: {{ when-changed: [.git/HEAD] }} }}\n"
+        ))
+        .is_err()
+    );
+    let config =
+        load("    type: docker\n    image: x\n    source: { type: git, repo: r }\n").unwrap();
+    assert!(
+        config.invalid_services["s"]
+            .reason
+            .contains("requires directory")
+    );
 }
 
-struct RestartCounter(AtomicUsize);
+struct RestartCounter {
+    restarts: AtomicUsize,
+    failures_left: AtomicUsize,
+}
+
+impl RestartCounter {
+    fn new(failures: usize) -> Self {
+        Self {
+            restarts: AtomicUsize::new(0),
+            failures_left: AtomicUsize::new(failures),
+        }
+    }
+    fn count(&self) -> usize {
+        self.restarts.load(Ordering::SeqCst)
+    }
+}
 
 #[async_trait]
 impl Backend for RestartCounter {
@@ -343,7 +435,14 @@ impl Backend for RestartCounter {
         Ok(())
     }
     async fn restart(&self, _: &str, _: &Service) -> Result<()> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        if self
+            .failures_left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("simulated kickstart failure");
+        }
+        self.restarts.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn logs(&self, _: &str, _: &Service, _: usize) -> Result<String> {
@@ -351,52 +450,90 @@ impl Backend for RestartCounter {
     }
 }
 
+struct ProcessRepo {
+    _dir: TempDir,
+    repo: PathBuf,
+    service: Service,
+    coordinator: DeployCoordinator,
+}
+
+impl ProcessRepo {
+    fn new(restart: &str) -> Self {
+        let dir = tempdir().unwrap();
+        let (repo, url) = upstream(
+            dir.path(),
+            &[("server/main.js", "v1"), ("site/index.html", "v1")],
+        );
+        let paths = ConfigPaths::from_root(dir.path().join("vanity"));
+        paths.ensure_runtime_dirs().unwrap();
+        let service: Service = serde_yaml::from_str(&format!(
+            "type: process\ncommand: ./run\ndirectory: {}/checkout\nsource: {{ type: git, repo: '{url}' }}\ndeploy: {{ restart: {restart} }}\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        let state = Arc::new(StateStore::load(&paths).unwrap());
+        let coordinator = DeployCoordinator::new(Arc::new(SystemRunner), state, paths);
+        Self {
+            _dir: dir,
+            repo,
+            service,
+            coordinator,
+        }
+    }
+    fn commit(&self, files: &[(&str, &str)]) {
+        for (path, body) in files {
+            fs::write(self.repo.join(path), body).unwrap();
+        }
+        git(&self.repo, &["add", "-A"]);
+        git(
+            &self.repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "next",
+            ],
+        );
+    }
+    async fn deploy(&self, backend: &RestartCounter, retry: bool) -> Result<()> {
+        self.coordinator
+            .deploy("game", &self.service, backend, "manual", retry)
+            .await
+            .map(|_| ())
+    }
+}
+
 /// Deploys a process service twice from a real local repo and counts restarts.
 async fn restarts_over_two_deploys(restart: &str, second_commit: &[(&str, &str)]) -> usize {
-    let dir = tempdir().unwrap();
-    let (repo, url) = upstream(
-        dir.path(),
-        &[("server/main.js", "v1"), ("site/index.html", "v1")],
+    let repo = ProcessRepo::new(restart);
+    let backend = RestartCounter::new(0);
+    repo.deploy(&backend, false).await.unwrap();
+    assert_eq!(backend.count(), 1, "first deploy creates the watched files");
+    repo.commit(second_commit);
+    repo.deploy(&backend, false).await.unwrap();
+    backend.count() - 1
+}
+
+#[tokio::test]
+async fn a_failed_restart_is_retried_on_the_next_deploy() {
+    let repo = ProcessRepo::new("{ when-changed: [server] }");
+    let backend = RestartCounter::new(0);
+    repo.deploy(&backend, false).await.unwrap();
+    repo.commit(&[("server/main.js", "v2")]);
+    backend.failures_left.store(1, Ordering::SeqCst);
+    assert!(repo.deploy(&backend, false).await.is_err());
+    assert_eq!(backend.count(), 1);
+    repo.deploy(&backend, true).await.unwrap();
+    assert_eq!(
+        backend.count(),
+        2,
+        "retry restarts although the checkout already holds v2"
     );
-    let paths = ConfigPaths::from_root(dir.path().join("vanity"));
-    paths.ensure_runtime_dirs().unwrap();
-    let service: Service = serde_yaml::from_str(&format!(
-        "type: process\ncommand: ./run\ndirectory: {}/checkout\nsource: {{ type: git, repo: '{url}' }}\ndeploy: {{ restart: {restart} }}\n",
-        dir.path().display()
-    ))
-    .unwrap();
-    let state = Arc::new(StateStore::load(&paths).unwrap());
-    let coordinator = DeployCoordinator::new(Arc::new(SystemRunner), state, paths);
-    let backend = RestartCounter(AtomicUsize::new(0));
-    coordinator
-        .deploy("game", &service, &backend, "manual", false)
-        .await
-        .unwrap();
-    let after_first = backend.0.load(Ordering::SeqCst);
-    assert_eq!(after_first, 1, "first deploy creates the watched files");
-    for (path, body) in second_commit {
-        fs::write(repo.join(path), body).unwrap();
-    }
-    git(&repo, &["add", "-A"]);
-    git(
-        &repo,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "next",
-        ],
-    );
-    coordinator
-        .deploy("game", &service, &backend, "manual", false)
-        .await
-        .unwrap();
-    backend.0.load(Ordering::SeqCst) - after_first
 }
 
 #[tokio::test]
@@ -488,6 +625,33 @@ fn flags_a_launch_agent_that_runs_a_deploy_loop() {
     assert!(
         matches!(&found[0].host, DeployerHost::Launchd { label, .. } if label == "com.prawn.autodeploy")
     );
+}
+
+#[test]
+fn does_not_match_a_sibling_directory_with_the_same_prefix() {
+    let (dir, config, agents) = audit_host(|_| String::new());
+    let script = dir.path().join("admin-deploy.sh");
+    fs::write(
+        &script,
+        format!(
+            "cd {}/prawn-admin && git pull && docker compose up -d\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        agents.join("com.admin.deploy.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.admin.deploy</string>
+<key>ProgramArguments</key><array><string>{}</string></array>
+</dict></plist>"#,
+            script.display()
+        ),
+    )
+    .unwrap();
+    assert!(find_hand_rolled_deployers(&config, &agents).is_empty());
 }
 
 #[test]

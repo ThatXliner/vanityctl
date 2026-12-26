@@ -2,6 +2,8 @@
 //! the built-in Git deploy, instead of hand-writing YAML or a watcher loop.
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -269,7 +271,7 @@ impl DeployInit {
             );
         }
         let tracked = self.git(directory, &["ls-files"])?;
-        let tracked_data: Vec<&str> = tracked.lines().filter(|p| looks_like_data(p)).collect();
+        let tracked_data: Vec<&str> = tracked.lines().filter(|p| is_database_file(p)).collect();
         if !tracked_data.is_empty() {
             bail!(
                 "{} tracks data files that every deploy would reset: {}; move persistent data out of the checkout and untrack it",
@@ -288,6 +290,23 @@ impl DeployInit {
                 "persistent data lives inside the checkout ({}). Deploys never delete untracked files, but keep data outside the service directory so no Git operation can reach it",
                 data.join(", ")
             ));
+        }
+        let unpushed = self.git(
+            directory,
+            &[
+                "rev-list",
+                "--max-count=10",
+                "HEAD",
+                "--not",
+                "--remotes=origin",
+            ],
+        )?;
+        if !unpushed.trim().is_empty() {
+            bail!(
+                "{} has commits that are not on origin; the first deploy's `git reset --hard` would drop them from the branch. Push them, or run `git fetch` if they are already pushed:\n{}",
+                directory.display(),
+                first_lines(&unpushed)
+            );
         }
         let head = self.git(directory, &["rev-parse", "HEAD"])?;
         Ok(Checkout::Existing {
@@ -345,11 +364,14 @@ impl DeployInit {
             file.file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or("config.yaml"),
-            Utc::now().format("%Y%m%dT%H%M%SZ")
+            Utc::now().format("%Y%m%dT%H%M%S%.6fZ")
         ));
-        fs::write(&backup, original)?;
+        // The registry may hold inline environment values; keep its permissions.
+        let mode = fs::metadata(file)?.permissions().mode() & 0o777;
+        write_new(&backup, original.as_bytes(), mode)?;
         let tmp = file.with_extension("yaml.vanityctl-tmp");
-        fs::write(&tmp, serde_yaml::to_string(&document)?)?;
+        fs::remove_file(&tmp).ok();
+        write_new(&tmp, serde_yaml::to_string(&document)?.as_bytes(), mode)?;
         fs::rename(&tmp, file)?;
         if let Err(error) = HostConfig::load(&self.paths) {
             fs::write(file, original)?;
@@ -460,10 +482,19 @@ fn bind_mounts_inside(service: &Service, directory: &Path) -> Vec<String> {
         .collect()
 }
 
-fn looks_like_data(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let extension_is_data = [
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn is_database_file(path: &str) -> bool {
+    [
         ".db",
         ".sqlite",
         ".sqlite3",
@@ -473,8 +504,13 @@ fn looks_like_data(path: &str) -> bool {
         ".sqlite-shm",
     ]
     .iter()
-    .any(|ext| file.ends_with(ext));
-    extension_is_data
+    .any(|ext| path.ends_with(ext))
+}
+
+/// Database files and the usual data directories, for untracked paths.
+fn looks_like_data(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    is_database_file(path)
         || path
             .split('/')
             .any(|part| matches!(part, "data" | "uploads" | "storage" | "db" | "pgdata"))

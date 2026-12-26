@@ -974,6 +974,7 @@ impl Manager {
     fn spawn_poll_worker(self: &Arc<Self>, name: String, workers: Arc<Mutex<HashSet<String>>>) {
         let manager = self.clone();
         tokio::spawn(async move {
+            let mut last_poll = std::time::Instant::now();
             loop {
                 let Ok(current) = manager.service(&name) else {
                     break;
@@ -981,9 +982,18 @@ impl Manager {
                 if current.source.is_none() {
                     break;
                 }
+                // Re-read the interval at least every 30 s, so a shorter interval applies soon.
                 let interval = DeployCoordinator::polling_interval(&current)
                     .unwrap_or(std::time::Duration::from_secs(60));
-                tokio::time::sleep(interval).await;
+                let elapsed = last_poll.elapsed();
+                if elapsed < interval {
+                    tokio::time::sleep(
+                        (interval - elapsed).min(std::time::Duration::from_secs(30)),
+                    )
+                    .await;
+                    continue;
+                }
+                last_poll = std::time::Instant::now();
                 if let Err(error) = manager.poll_once(&name).await {
                     let _ = manager.state.event(
                         "deployment",

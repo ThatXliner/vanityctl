@@ -24,6 +24,10 @@ pub struct ServiceState {
     pub enabled_override: Option<bool>,
     #[serde(default)]
     pub failed_commit: Option<String>,
+    /// Content hashes of `deploy.restart.when-changed` paths for the code the
+    /// process was last started with, keyed by watched path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_fingerprint: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

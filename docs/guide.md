@@ -305,8 +305,9 @@ The plan checks these things before it writes anything:
   checkout. No other Git-deployed service may use it.
 - `git ls-remote` can resolve the branch from this host.
 - The directory is empty, or a clean checkout of the same repository. Every
-  deploy runs `git reset --hard`, so `deploy init` refuses a checkout with
-  uncommitted changes or tracked database files (`*.db`, `*.sqlite`, `data/`).
+  deploy runs `git reset --hard`, so `deploy init` refuses a checkout that has
+  uncommitted changes, commits that are not on `origin`, or tracked database
+  files (`*.db`, `*.sqlite`).
 - A process service names its restart behavior (see the next section).
 
 The plan also warns when untracked data sits inside the checkout, when a Docker
@@ -362,9 +363,9 @@ value:
 - `always` restarts the process after every successful deploy.
 - `never` leaves the process running. It picks up the new code at its next start.
 - `when-changed` restarts the process only when a watched file or directory
-  differs between the start of the deploy and the end of the build. Use it for
-  servers with live sessions, such as a game server that must not drop matches
-  for a change to static files.
+  differs from the code the process last started with. Use it for servers with
+  live sessions, such as a game server that must not drop matches for a change
+  to static files. If a restart fails, the next deploy or `--retry` restarts it.
 
 ```console
 vanityctl deploy init game --repo git@github.com:me/game.git \

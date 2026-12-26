@@ -195,8 +195,8 @@ fn deploy_target(
                 || script
                     .zip(expanded.as_deref())
                     .is_some_and(|(script, dir)| script.starts_with(dir))
-                || directory.is_some_and(|d| body.contains(d))
-                || expanded.is_some_and(|d| body.contains(&*d.to_string_lossy()))
+                || directory.is_some_and(|d| mentions_path(body, d))
+                || expanded.is_some_and(|d| mentions_path(body, &d.to_string_lossy()))
         })
         .map(|(name, _)| name.clone())
 }
@@ -224,6 +224,19 @@ fn acts_on_workload(body: &str) -> bool {
         "systemctl restart",
     ];
     ACTIONS.iter().any(|action| body.contains(action))
+}
+
+/// Whether `body` names `path` itself or something inside it, not a sibling
+/// that merely shares a prefix (`~/apps/site` versus `~/apps/site-admin`).
+fn mentions_path(body: &str, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    !path.is_empty()
+        && body.match_indices(path).any(|(at, m)| {
+            body[at + m.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '/' | '"' | '\'' | ';' | ')') || c.is_whitespace())
+        })
 }
 
 fn names_service(body: &str, name: &str) -> bool {

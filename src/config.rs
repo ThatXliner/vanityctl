@@ -404,19 +404,18 @@ fn validate_service_config(name: &str, svc: &Service) -> Result<()> {
                 bail!("service {name}: deploy.restart.when-changed needs at least one path")
             }
             Some(DeployRestart::WhenChanged(paths))
-                if paths
-                    .iter()
-                    .any(|p| Path::new(p).is_absolute() || p.split('/').any(|c| c == "..")) =>
+                if paths.iter().any(|p| {
+                    Path::new(p).is_absolute()
+                        || p.split('/').all(|c| c.is_empty() || c == ".")
+                        || p.split('/').any(|c| c == ".." || c == ".git")
+                }) =>
             {
                 bail!(
-                    "service {name}: deploy.restart.when-changed paths must be relative to the service directory"
+                    "service {name}: deploy.restart.when-changed paths must name files or directories inside the service directory, not the whole checkout or .git"
                 )
             }
             _ => {}
         }
-    }
-    if svc.source.is_some() && svc.directory.is_none() {
-        bail!("service {name}: source requires directory, the service's one Git checkout");
     }
     for value in svc.environment.values() {
         if value.contains("${") {
@@ -431,6 +430,9 @@ fn validate_service_config(name: &str, svc: &Service) -> Result<()> {
 /// Checks the files and directories a valid entry points at. These can be
 /// missing now and appear later, so a failure sets only this service aside.
 fn check_service_environment(name: &str, svc: &Service) -> Result<()> {
+    if svc.source.is_some() && svc.directory.is_none() {
+        bail!("service {name}: source requires directory, the service's one Git checkout");
+    }
     if matches!(svc.kind, ServiceType::Process | ServiceType::Job)
         && let Some(path) = &svc.env_file
     {
