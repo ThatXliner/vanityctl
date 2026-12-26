@@ -435,11 +435,10 @@ impl Backend for RestartCounter {
         Ok(())
     }
     async fn restart(&self, _: &str, _: &Service) -> Result<()> {
-        if self
-            .failures_left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
+        let failures_left = self.failures_left.load(Ordering::SeqCst);
+        if failures_left > 0 {
+            self.failures_left
+                .store(failures_left - 1, Ordering::SeqCst);
             anyhow::bail!("simulated kickstart failure");
         }
         self.restarts.fetch_add(1, Ordering::SeqCst);
