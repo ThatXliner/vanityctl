@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -16,6 +16,7 @@ use crate::{
     backend::BackendSet,
     config::{ConfigPaths, HostConfig, InvalidService, expand_path},
     deploy::DeployCoordinator,
+    deploy_audit::{HandRolledDeployer, find_hand_rolled_deployers},
     dns::{DnsReconciler, DnsStatus},
     model::{DeploymentRecord, Event, JobRun, RuntimeState, Service, ServiceStatus, ServiceType},
     plugin::{PluginApplication, PluginResolution, application_directory, stdlib_catalog},
@@ -62,6 +63,8 @@ pub struct DoctorReport {
     pub config: String,
     pub resources: HostResources,
     pub checks: Vec<DoctorCheck>,
+    /// Setup smells that do not make the host unhealthy.
+    pub advisories: Vec<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -660,12 +663,38 @@ impl Manager {
                 "unknown service {name:?}; run `vanityctl discover` to find unregistered resources"
             );
         }
-        let services: Vec<_> = config.services.iter().filter(|(n, _)| name.is_none_or(|name| name == n.as_str()))
-            .map(|(name, s)| json!({"name":name,"type":s.kind,"description":s.description,
-                "directory":s.directory,"files":if s.kind == ServiceType::Compose {s.compose_files()} else {vec![]},
-                "gitDeployment":s.source.is_some(),"environmentKeys":s.environment.keys().collect::<Vec<_>>(),
-                "commands":{"status":["vanityctl","status",name,"--json"],"up":["vanityctl","up",name],
-                    "logs":["vanityctl","logs",name],"restart":["vanityctl","restart",name]}})).collect();
+        let loops = self.hand_rolled_deployers(&config);
+        let services: Vec<_> = config
+            .services
+            .iter()
+            .filter(|(n, _)| name.is_none_or(|name| name == n.as_str()))
+            .map(|(name, s)| {
+                let mut commands = json!({"status":["vanityctl","status",name,"--json"],"up":["vanityctl","up",name],
+                    "logs":["vanityctl","logs",name],"restart":["vanityctl","restart",name]});
+                let deploy = match (&s.source, &s.deploy) {
+                    (Some(source), deploy) => {
+                        commands["deploy"] = json!(["vanityctl","deploy",name]);
+                        commands["deployLogs"] = json!(["vanityctl","deploy","logs",name]);
+                        json!({"auto":deploy.as_ref().is_some_and(|d| d.auto),"branch":source.branch,
+                            "interval":DeployCoordinator::polling_interval(s).map(|i| format!("{}s", i.as_secs())),
+                            "restart":(s.kind == ServiceType::Process).then(|| deploy.as_ref().and_then(|d| d.restart.clone()))})
+                    }
+                    (None, _) => {
+                        let mut init = vec!["vanityctl","deploy","init",name,"--repo","<git-url>"];
+                        if s.kind == ServiceType::Process {
+                            init.extend(["--restart","<always|never|when-changed>"]);
+                        }
+                        commands["setupDeploy"] = json!(init);
+                        Value::Null
+                    }
+                };
+                let hand_rolled: Vec<String> = loops.iter().filter(|d| d.target == *name).map(|d| d.advice()).collect();
+                json!({"name":name,"type":s.kind,"description":s.description,
+                    "directory":s.directory,"files":if s.kind == ServiceType::Compose {s.compose_files()} else {vec![]},
+                    "gitDeployment":s.source.is_some(),"deploy":deploy,"handRolledDeployers":hand_rolled,
+                    "environmentKeys":s.environment.keys().collect::<Vec<_>>(),"commands":commands})
+            })
+            .collect();
         let invalid: Vec<_> = config
             .invalid_services
             .iter()
@@ -674,7 +703,7 @@ impl Manager {
             .collect();
         Ok(
             json!({"schemaVersion":1,"services":services,"invalidServices":invalid,"config":self.paths.config,
-            "guidance":"Use up SERVICE for initial creation and config/env changes; start only resumes existing resources. Global apply reconciles every configured service. Use discover for unregistered resources; discovery never adopts them."}),
+            "guidance":"Use up SERVICE for initial creation and config/env changes; start only resumes existing resources. Global apply reconciles every configured service. Use discover for unregistered resources; discovery never adopts them. To deploy a service automatically from Git, run commands.setupDeploy (a dry run; add --execute) instead of writing a watcher script, launchd job or extra clone."}),
         )
     }
 
@@ -799,8 +828,10 @@ impl Manager {
         checks.push(check_command(&self.runner, "docker", &["info"]));
         #[cfg(target_os = "macos")]
         checks.push(check_command(&self.runner, "launchctl", &["version"]));
+        let mut advisories = vec![];
         match self.config() {
             Ok(config) => {
+                advisories = self.deploy_advisories(&config);
                 let problems = config.problems();
                 checks.push(DoctorCheck {
                     name: "configuration".into(),
@@ -827,7 +858,33 @@ impl Manager {
             config: self.paths.config.display().to_string(),
             resources: self.host_resources(),
             checks,
+            advisories,
         }
+    }
+
+    fn deploy_advisories(&self, config: &HostConfig) -> Vec<String> {
+        let loops = self
+            .hand_rolled_deployers(config)
+            .into_iter()
+            .map(|d| d.advice());
+        let silent = config
+            .services
+            .iter()
+            .filter(|(_, s)| {
+                s.kind == ServiceType::Process
+                    && s.source.is_some()
+                    && s.deploy.as_ref().is_none_or(|d| d.restart.is_none())
+            })
+            .map(|(name, _)| {
+                format!("`{name}` deploys rebuild the checkout but never restart the process; set deploy.restart to always, never or when-changed")
+            });
+        loops.chain(silent).collect()
+    }
+
+    fn hand_rolled_deployers(&self, config: &HostConfig) -> Vec<HandRolledDeployer> {
+        dirs::home_dir()
+            .map(|home| find_hand_rolled_deployers(config, &home.join("Library/LaunchAgents")))
+            .unwrap_or_default()
     }
     fn host_resources(&self) -> HostResources {
         let mut system = self
@@ -870,11 +927,11 @@ impl Manager {
         let mut out = String::from(
             "# vanityctl machine context\n\nAll managed workloads must be operated through vanityctl. Do not manually kill managed processes or replace managed containers.\n\n## Services\n",
         );
-        for (name, svc) in config.services {
+        for (name, svc) in &config.services {
             out.push_str(&format!(
                 "- `{name}` ({:?}): {}\n",
                 svc.kind,
-                svc.description.unwrap_or_else(|| "no description".into())
+                svc.description.as_deref().unwrap_or("no description")
             ));
         }
         for (name, invalid) in &config.invalid_services {
@@ -885,58 +942,89 @@ impl Manager {
         }
         out.push_str("\nStart with `vanityctl agent-context <service> --json` for focused metadata and operation commands. Use `vanityctl discover <query> --json` for unregistered resources; discovery never adopts them. Use `vanityctl up <service>` for initial creation and configuration/environment changes. `start` only resumes existing resources; global `apply` reconciles every service.\n");
         out.push_str("Useful commands: `vanityctl status <service> --json`, `vanityctl logs <service> --lines 50`, `vanityctl restart <service>`, and `vanityctl deploy <service>` for configured Git deployments.\n");
+        out.push_str("To deploy a service automatically from Git, run `vanityctl deploy init <service> --repo URL` (dry run; add --execute). Do not write a watcher script, launchd job or extra clone for it.\n");
+        for advisory in self.deploy_advisories(&config) {
+            out.push_str(&format!("- WARNING: {advisory}\n"));
+        }
         Ok(out)
     }
 
+    /// Keeps one poll worker per Git-backed service. The registry is re-read
+    /// periodically, so `deploy init` takes effect without restarting hostd.
     pub fn start_auto_deployers(self: &Arc<Self>) -> Result<()> {
-        for (name, service) in self.config()?.services {
-            if service.source.is_none() {
-                continue;
-            }
-            let interval = DeployCoordinator::polling_interval(&service)
-                .unwrap_or(std::time::Duration::from_secs(60));
-            let manager = self.clone();
-            tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.tick().await;
-                loop {
-                    ticker.tick().await;
-                    let result = async {
-                        let current = manager.service(&name)?;
-                        let snapshot = manager.state.snapshot();
-                        let configured = current.deploy.as_ref().map(|d| d.auto).unwrap_or(false);
-                        let enabled = snapshot
-                            .services
-                            .get(&name)
-                            .and_then(|s| s.auto_deploy_override)
-                            .unwrap_or(configured);
-                        if !enabled {
-                            return anyhow::Ok(());
+        self.config()?;
+        let manager = self.clone();
+        let workers = Arc::new(Mutex::new(HashSet::<String>::new()));
+        tokio::spawn(async move {
+            loop {
+                if let Ok(config) = manager.config() {
+                    for (name, service) in config.services {
+                        if service.source.is_some() && workers.lock().unwrap().insert(name.clone())
+                        {
+                            manager.spawn_poll_worker(name, workers.clone());
                         }
-                        let remote = manager.deployer.remote_commit(&current)?;
-                        let local = snapshot
-                            .services
-                            .get(&name)
-                            .and_then(|s| s.deployment.deployed_commit.as_deref());
-                        let failed = snapshot
-                            .services
-                            .get(&name)
-                            .and_then(|s| s.failed_commit.as_deref());
-                        if local != Some(&remote) && failed != Some(&remote) {
-                            manager.deploy(&name, "git-poll", false).await?;
-                        }
-                        anyhow::Ok(())
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        let _ = manager.state.event(
-                            "deployment",
-                            Some(&name),
-                            format!("poll failed: {error:#}"),
-                        );
                     }
                 }
-            });
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        Ok(())
+    }
+
+    fn spawn_poll_worker(self: &Arc<Self>, name: String, workers: Arc<Mutex<HashSet<String>>>) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let mut last_poll = std::time::Instant::now();
+            loop {
+                let Ok(current) = manager.service(&name) else {
+                    break;
+                };
+                if current.source.is_none() {
+                    break;
+                }
+                // Re-read the interval at least every 30 s, so a shorter interval applies soon.
+                let interval = DeployCoordinator::polling_interval(&current)
+                    .unwrap_or(std::time::Duration::from_secs(60));
+                let elapsed = last_poll.elapsed();
+                if elapsed < interval {
+                    tokio::time::sleep(
+                        (interval - elapsed).min(std::time::Duration::from_secs(30)),
+                    )
+                    .await;
+                    continue;
+                }
+                last_poll = std::time::Instant::now();
+                if let Err(error) = manager.poll_once(&name).await {
+                    let _ = manager.state.event(
+                        "deployment",
+                        Some(&name),
+                        format!("poll failed: {error:#}"),
+                    );
+                }
+            }
+            workers.lock().unwrap().remove(&name);
+        });
+    }
+
+    async fn poll_once(&self, name: &str) -> Result<()> {
+        let current = self.service(name)?;
+        let Some(_) = current.source else {
+            return Ok(());
+        };
+        let snapshot = self.state.snapshot();
+        let state = snapshot.services.get(name);
+        let configured = current.deploy.as_ref().map(|d| d.auto).unwrap_or(false);
+        if !state
+            .and_then(|s| s.auto_deploy_override)
+            .unwrap_or(configured)
+        {
+            return Ok(());
+        }
+        let remote = self.deployer.remote_commit(&current)?;
+        let local = state.and_then(|s| s.deployment.deployed_commit.as_deref());
+        let failed = state.and_then(|s| s.failed_commit.as_deref());
+        if local != Some(&remote) && failed != Some(&remote) {
+            self.deploy(name, "git-poll", false).await?;
         }
         Ok(())
     }

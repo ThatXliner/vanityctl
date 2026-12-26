@@ -3,6 +3,8 @@ pub mod api;
 pub mod backend;
 pub mod config;
 pub mod deploy;
+pub mod deploy_audit;
+pub mod deploy_init;
 pub mod discovery;
 pub mod dns;
 pub mod install;

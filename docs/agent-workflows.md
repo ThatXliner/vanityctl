@@ -60,7 +60,8 @@ to restart it without re-reading changed Compose environment inputs.
 
 ## Deployment and verification
 
-If focused context says Git deployment is configured:
+If focused context shows a `deploy` object, the service already deploys from
+Git:
 
 ```sh
 vanityctl deploy app
@@ -68,9 +69,32 @@ vanityctl deploy logs app
 vanityctl status app --json
 ```
 
-Otherwise follow the app's existing deployer and document that integration in
-the host infrastructure repo. Registering an existing Compose stack does not
-silently replace its GitHub Actions job or external auto-deployment agent.
+## Set up automatic deploys from Git
+
+If `deploy` is `null`, the service has no Git deploy yet. To set one up, run the
+`setupDeploy` command from focused context. It is a dry run:
+
+```sh
+vanityctl deploy init app --repo git@github.com:me/app.git --build "npm ci"
+vanityctl deploy init app --repo git@github.com:me/app.git --build "npm ci" --execute
+vanityctl deploy app
+```
+
+For a native process, also pass `--restart always`, `--restart never`, or
+`--restart when-changed --watch PATH`. Pick `when-changed` when a restart would
+drop live sessions. The [operator guide](guide.md#git-deployment-and-automatic-deploys)
+has the full flag list and a native-process example.
+
+Don't write a watcher script, a launchd job, a cron entry or a second clone to
+deploy a registered service. vanityctl already polls, keeps one checkout per
+service, prevents overlapping deploys and records failed commits. If
+`handRolledDeployers` or `doctor` reports an existing loop, plan its replacement
+with `deploy init`, confirm the first built-in deploy, then remove the loop.
+
+An external deployer that does more than fetch, build and restart can stay. An
+example is one that deploys a CI-built image tagged by commit. Record it in the
+host's infrastructure repo. Registering an existing Compose stack does not
+silently replace its GitHub Actions job or external auto-deployer.
 
 After any change, run the application's meaningful local/public health check.
 This remains application-specific: a running container is insufficient evidence

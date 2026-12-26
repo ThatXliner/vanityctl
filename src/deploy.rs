@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
@@ -9,13 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
     backend::Backend,
     config::{ConfigPaths, expand_path},
-    model::{DeployTrigger, DeploymentRecord, Service},
+    model::{DeployRestart, DeployTrigger, DeploymentRecord, Service},
     runner::SharedRunner,
     state::StateStore,
 };
@@ -178,6 +179,13 @@ impl DeployCoordinator {
                 .as_deref()
                 .context("Git-backed service requires directory")?,
         )?;
+        let restart = service.deploy.as_ref().and_then(|d| d.restart.as_ref());
+        let running = match restart {
+            Some(DeployRestart::WhenChanged(paths)) => {
+                Some(self.running_fingerprint(name, &directory, paths)?)
+            }
+            _ => None,
+        };
         if !directory.join(".git").exists() {
             if directory.exists() && fs::read_dir(&directory)?.next().is_some() {
                 bail!(
@@ -236,6 +244,41 @@ impl DeployCoordinator {
         }
         write_log(log, "build/hooks succeeded; reconciling workload")?;
         backend.deploy(name, service).await?;
+        let restart_reason = match (restart, &running) {
+            (Some(DeployRestart::Always), _) => Some("deploy.restart is always".to_string()),
+            (Some(DeployRestart::WhenChanged(paths)), Some(running)) => {
+                let built = fingerprint(&directory, paths);
+                let changed: Vec<&str> = paths
+                    .iter()
+                    .filter(|path| running.get(*path) != built.get(*path))
+                    .map(String::as_str)
+                    .collect();
+                if changed.is_empty() {
+                    write_log(
+                        log,
+                        "watched paths match the running code; leaving the process running",
+                    )?;
+                    None
+                } else {
+                    Some(format!("changed: {}", changed.join(", ")))
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = restart_reason {
+            write_log(log, format!("restarting process ({reason})"))?;
+            backend.restart(name, service).await?;
+            if let Some(DeployRestart::WhenChanged(paths)) = restart {
+                let built = fingerprint(&directory, paths);
+                self.state.update(|state| {
+                    state
+                        .services
+                        .entry(name.into())
+                        .or_default()
+                        .running_fingerprint = Some(built);
+                })?;
+            }
+        }
         if let Some(deploy) = &service.deploy {
             for hook in &deploy.after {
                 run_logged(
@@ -250,6 +293,35 @@ impl DeployCoordinator {
         write_log(log, "deployment succeeded")
     }
 
+    /// The watched-path hashes of the code the process runs. The first
+    /// `when-changed` deploy records what is on disk before touching it, so a
+    /// deploy that fails after the reset still restarts on retry.
+    fn running_fingerprint(
+        &self,
+        name: &str,
+        directory: &Path,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, String>> {
+        if let Some(stored) = self
+            .state
+            .snapshot()
+            .services
+            .get(name)
+            .and_then(|s| s.running_fingerprint.clone())
+        {
+            return Ok(stored);
+        }
+        let current = fingerprint(directory, paths);
+        self.state.update(|state| {
+            state
+                .services
+                .entry(name.into())
+                .or_default()
+                .running_fingerprint = Some(current.clone());
+        })?;
+        Ok(current)
+    }
+
     pub fn polling_interval(service: &Service) -> Option<std::time::Duration> {
         let deploy = service.deploy.as_ref()?;
         if !deploy.auto {
@@ -260,6 +332,56 @@ impl DeployCoordinator {
             None => Some(std::time::Duration::from_secs(60)),
             _ => None,
         }
+    }
+}
+
+/// Hex content hash of each watched file or directory tree that exists.
+fn fingerprint(directory: &Path, paths: &[String]) -> BTreeMap<String, String> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let root = directory.join(path);
+            fs::symlink_metadata(&root).ok()?;
+            let mut hasher = Sha256::new();
+            hash_tree(&root, &root, &mut hasher);
+            Some((path.clone(), format!("{:x}", hasher.finalize())))
+        })
+        .collect()
+}
+
+fn hash_tree(root: &Path, path: &Path, hasher: &mut Sha256) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    hasher.update(
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    if meta.is_dir() {
+        if path.file_name().is_some_and(|n| n == ".git") {
+            return;
+        }
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            hash_tree(root, &entry, hasher);
+        }
+    } else if meta.is_symlink() {
+        hasher.update(
+            fs::read_link(path)
+                .unwrap_or_default()
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+    } else {
+        hasher.update(fs::read(path).unwrap_or_default());
     }
 }
 

@@ -4,7 +4,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
-use vanityctl::{ConfigPaths, HostConfig, adopt::LaunchdAdopter, runner::SystemRunner};
+use vanityctl::{
+    ConfigPaths, HostConfig,
+    adopt::LaunchdAdopter,
+    deploy_init::{DeployInit, DeployInitRequest},
+    model::DeployRestart,
+    runner::SystemRunner,
+};
 
 #[derive(Parser)]
 #[command(
@@ -79,9 +85,15 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         lines: usize,
     },
+    /// Deploy a Git-backed service now, or set up and inspect Git deploys.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Deploy {
-        target: String,
-        name: Option<String>,
+        #[command(subcommand)]
+        command: Option<DeployCommand>,
+        /// Service to deploy now
+        #[arg(required = true)]
+        service: Option<String>,
+        /// Deploy the remote commit even though it already failed
         #[arg(long)]
         retry: bool,
     },
@@ -134,6 +146,96 @@ enum AdoptCommand {
         #[arg(long)]
         execute: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum DeployCommand {
+    /// Give a registered service the built-in Git auto-deploy (dry run unless --execute).
+    /// Use this instead of writing a watcher script or launchd job.
+    Init(DeployInitArgs),
+    History {
+        service: String,
+    },
+    Logs {
+        service: String,
+    },
+    /// Turn polling on until the next apply (runtime override).
+    AutoEnable {
+        service: String,
+    },
+    /// Turn polling off until the next apply (runtime override).
+    AutoDisable {
+        service: String,
+    },
+}
+
+#[derive(Clone, clap::Args)]
+struct DeployInitArgs {
+    service: String,
+    /// Git URL this host can fetch, e.g. git@github.com:me/app.git
+    #[arg(long)]
+    repo: String,
+    #[arg(long, default_value = "main")]
+    branch: String,
+    /// How often hostd checks the branch with git ls-remote
+    #[arg(long, default_value = "60s")]
+    interval: String,
+    /// Configure the source without automatic polling; deploy with `vanityctl deploy NAME`
+    #[arg(long)]
+    manual: bool,
+    /// Shell command run in the checkout after reset, before build (repeatable)
+    #[arg(long = "before", value_name = "CMD")]
+    before: Vec<String>,
+    /// Build command run in the checkout (repeatable)
+    #[arg(long = "build", value_name = "CMD")]
+    build: Vec<String>,
+    /// Command run after the workload is reconciled (repeatable)
+    #[arg(long = "after", value_name = "CMD")]
+    after: Vec<String>,
+    /// Process services only: whether a deploy restarts the running process
+    #[arg(long, value_enum)]
+    restart: Option<RestartChoice>,
+    /// Path relative to the checkout that triggers a restart when it changes (with --restart when-changed)
+    #[arg(long = "watch", value_name = "PATH")]
+    watch: Vec<String>,
+    /// Write the configuration. Without this flag, only the plan is shown.
+    #[arg(long)]
+    execute: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RestartChoice {
+    Always,
+    Never,
+    WhenChanged,
+}
+
+impl DeployInitArgs {
+    fn request(self) -> Result<DeployInitRequest> {
+        let restart = match (self.restart, self.watch.is_empty()) {
+            (Some(RestartChoice::WhenChanged), true) => {
+                bail!("--restart when-changed needs at least one --watch PATH")
+            }
+            (Some(RestartChoice::WhenChanged), false) => {
+                Some(DeployRestart::WhenChanged(self.watch))
+            }
+            (_, false) => bail!("--watch is only used with --restart when-changed"),
+            (Some(RestartChoice::Always), true) => Some(DeployRestart::Always),
+            (Some(RestartChoice::Never), true) => Some(DeployRestart::Never),
+            (None, true) => None,
+        };
+        Ok(DeployInitRequest {
+            service: self.service,
+            repo: self.repo,
+            branch: self.branch,
+            interval: self.interval,
+            auto: !self.manual,
+            before: self.before,
+            build: self.build,
+            after: self.after,
+            restart,
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -250,6 +352,25 @@ async fn main() -> Result<()> {
             print_json(&serde_json::to_value(result)?)?;
         } else {
             println!("{}", result.render());
+        }
+        return Ok(());
+    }
+    if let Command::Deploy {
+        command: Some(DeployCommand::Init(args)),
+        ..
+    } = &cli.command
+    {
+        let home = dirs::home_dir().context("cannot determine home directory")?;
+        let init = DeployInit::new(
+            ConfigPaths::discover()?,
+            std::sync::Arc::new(SystemRunner),
+            home.join("Library/LaunchAgents"),
+        );
+        let result = init.run(&args.clone().request()?, args.execute)?;
+        if cli.json {
+            print_json(&serde_json::to_value(result)?)?;
+        } else {
+            print!("{}", result.render());
         }
         return Ok(());
     }
@@ -377,10 +498,10 @@ async fn main() -> Result<()> {
             lines,
         } => follow_logs(&api, &service, lines, follow).await?,
         Command::Deploy {
-            target,
-            name,
+            command,
+            service,
             retry,
-        } => deploy_command(&api, &target, name.as_deref(), retry, cli.json).await?,
+        } => deploy_command(&api, command, service, retry, cli.json).await?,
         Command::Apply { dry_run } => {
             let (method, path) = if dry_run {
                 (Method::GET, "/api/apply/plan")
@@ -477,51 +598,14 @@ async fn action(api: &Api, name: &str, action: &str, json: bool) -> Result<()> {
 }
 async fn deploy_command(
     api: &Api,
-    target: &str,
-    name: Option<&str>,
+    command: Option<DeployCommand>,
+    service: Option<String>,
     retry: bool,
     json: bool,
 ) -> Result<()> {
-    match target {
-        "history" => {
-            let name = name.context("usage: vanityctl deploy history <service>")?;
-            output(
-                api.json(Method::GET, &format!("/api/services/{name}/deployments"))
-                    .await?,
-                json,
-            )
-        }
-        "logs" => {
-            let name = name.context("usage: vanityctl deploy logs <service>")?;
-            print!(
-                "{}",
-                api.text(&format!("/api/services/{name}/deployments/logs"))
-                    .await?
-            );
-            Ok(())
-        }
-        "auto-enable" | "auto-disable" => {
-            let name =
-                name.context("usage: vanityctl deploy auto-enable|auto-disable <service>")?;
-            api.json(
-                Method::POST,
-                &format!("/api/services/{name}/deploy/{target}"),
-            )
-            .await?;
-            println!(
-                "{} auto-deploy for {name} (runtime override; apply restores YAML)",
-                if target == "auto-enable" {
-                    "enabled"
-                } else {
-                    "disabled"
-                }
-            );
-            Ok(())
-        }
-        service => {
-            if name.is_some() {
-                bail!("unexpected argument; usage: vanityctl deploy <service>");
-            }
+    match command {
+        None => {
+            let service = service.context("usage: vanityctl deploy <service>")?;
             let q = if retry { "?retry=true" } else { "" };
             output(
                 api.json(Method::POST, &format!("/api/services/{service}/deploy{q}"))
@@ -529,7 +613,40 @@ async fn deploy_command(
                 json,
             )
         }
+        Some(DeployCommand::History { service }) => output(
+            api.json(Method::GET, &format!("/api/services/{service}/deployments"))
+                .await?,
+            json,
+        ),
+        Some(DeployCommand::Logs { service }) => {
+            print!(
+                "{}",
+                api.text(&format!("/api/services/{service}/deployments/logs"))
+                    .await?
+            );
+            Ok(())
+        }
+        Some(DeployCommand::AutoEnable { service }) => auto_deploy(api, &service, true).await,
+        Some(DeployCommand::AutoDisable { service }) => auto_deploy(api, &service, false).await,
+        Some(DeployCommand::Init(_)) => unreachable!("deploy init runs without hostd"),
     }
+}
+async fn auto_deploy(api: &Api, service: &str, enable: bool) -> Result<()> {
+    let route = if enable {
+        "auto-enable"
+    } else {
+        "auto-disable"
+    };
+    api.json(
+        Method::POST,
+        &format!("/api/services/{service}/deploy/{route}"),
+    )
+    .await?;
+    println!(
+        "{} auto-deploy for {service} (runtime override; apply restores YAML)",
+        if enable { "enabled" } else { "disabled" }
+    );
+    Ok(())
 }
 async fn follow_logs(api: &Api, name: &str, lines: usize, follow: bool) -> Result<()> {
     let path = format!("/api/services/{name}/logs?lines={lines}");
