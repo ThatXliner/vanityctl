@@ -397,6 +397,10 @@ game:
 `deploy.restart` is valid only for `type: process`. Without it, a process
 deploy never restarts the process, and `doctor` reports an advisory.
 
+The restart happens after the `build` hooks and before the `after` hooks.
+Put every step that produces or publishes what the restarted process runs in
+`build`. Use `after` only for checks that run against the restarted process.
+
 ### How a deploy runs
 
 A deploy fetches the configured branch, checks out its exact remote commit,

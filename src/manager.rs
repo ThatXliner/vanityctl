@@ -21,7 +21,7 @@ use crate::{
     model::{DeploymentRecord, Event, JobRun, RuntimeState, Service, ServiceStatus, ServiceType},
     plugin::{PluginApplication, PluginResolution, application_directory, stdlib_catalog},
     runner::{SharedRunner, SystemRunner},
-    state::{PersistentState, StateStore},
+    state::{PersistentState, ServiceState, StateStore},
 };
 
 pub struct Manager {
@@ -166,12 +166,14 @@ impl Manager {
                 value.health = Some("error".into());
                 value
             });
-        if let Some(state) = snapshot.services.get(name) {
-            if service.source.is_some() {
-                status.deployment = Some(state.deployment.clone());
-            }
-            status.latest_job = state.job_runs.last().cloned();
+        let state = snapshot.services.get(name);
+        if let Some(source) = &service.source {
+            let mut deployment = state.map(|s| s.deployment.clone()).unwrap_or_default();
+            deployment.auto = auto_deploys(service, state);
+            deployment.branch = source.branch.clone();
+            status.deployment = Some(deployment);
         }
+        status.latest_job = state.and_then(|s| s.job_runs.last().cloned());
         status
     }
     pub async fn status(&self, name: &str) -> Result<ServiceStatus> {
@@ -1013,11 +1015,7 @@ impl Manager {
         };
         let snapshot = self.state.snapshot();
         let state = snapshot.services.get(name);
-        let configured = current.deploy.as_ref().map(|d| d.auto).unwrap_or(false);
-        if !state
-            .and_then(|s| s.auto_deploy_override)
-            .unwrap_or(configured)
-        {
+        if !auto_deploys(&current, state) {
             return Ok(());
         }
         let remote = self.deployer.remote_commit(&current)?;
@@ -1051,6 +1049,14 @@ impl Manager {
         });
         Ok(())
     }
+}
+
+/// Whether hostd polls this service: the runtime override if one is set,
+/// otherwise `deploy.auto` from the configuration.
+fn auto_deploys(service: &Service, state: Option<&ServiceState>) -> bool {
+    state
+        .and_then(|s| s.auto_deploy_override)
+        .unwrap_or_else(|| service.deploy.as_ref().is_some_and(|d| d.auto))
 }
 
 fn invalid_status(name: &str, invalid: &InvalidService) -> ServiceStatus {
