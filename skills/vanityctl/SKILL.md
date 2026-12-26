@@ -29,11 +29,16 @@ invocations. SSH is transport; vanityctl supplies the operational knowledge.
    `start` only resumes an existing resource. Global `apply` reconciles every
    service; it is not a discovery command. Preserve configured image pins and
    overlay order.
-3. `agent-context` tells whether Git deployment is configured. Use `deploy NAME`
-   and `deploy logs NAME` only for a configured Git deployment. Otherwise inspect
-   the app's documented deployer; do not invent a competing one. Use `describe
-   NAME --json` only when full configuration detail is needed; command arguments
-   and source URLs in descriptions may contain private data.
+3. For deploys, read `deploy` in focused context. If it is set, use `deploy NAME`
+   and `deploy logs NAME`. If it is `null` and the user wants automatic deploys
+   from Git, run its `commands.setupDeploy` (`vanityctl deploy init NAME --repo
+   URL`, a dry run), review the plan, then add `--execute`. A process service
+   also needs `--restart always|never|when-changed --watch PATH`. Never write a
+   watcher script, launchd job, cron entry or extra clone for a registered
+   service. If `handRolledDeployers` is not empty, replace that loop with
+   `deploy init` before you change it. Use `describe NAME --json` only when full
+   configuration detail is needed; command arguments and source URLs in
+   descriptions may contain private data.
 4. After an authorized change, verify targeted status and the app's meaningful
    local/public health check. Running alone does not establish application health.
    Put persistent operational knowledge in the host's infrastructure repo and

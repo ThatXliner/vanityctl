@@ -51,6 +51,10 @@ vanityctl up my-app
 vanityctl restart my-app
 ```
 
+To deploy a service automatically whenever its Git branch changes, run
+`vanityctl deploy init my-app --repo URL`. It shows a plan, and `--execute`
+writes it. See [Git deployment](docs/guide.md#git-deployment-and-automatic-deploys).
+
 For agents, `discover QUERY --json` finds existing workloads and
 `agent-context NAME --json` supplies focused metadata and next commands.
 
@@ -58,7 +62,7 @@ For agents, `discover QUERY --json` finds existing workloads and
 
 - Docker containers and existing Compose stacks.
 - Native processes and scheduled jobs through macOS launchd.
-- Optional Git deployments and Cloudflare DNS reconciliation.
+- Automatic Git deploys for containers and native processes, and Cloudflare DNS reconciliation.
 
 A local daemon handles execution. Humans and agents use the same CLI and API;
 vanityctl does not require a hosted agent service or an LLM inside the daemon.

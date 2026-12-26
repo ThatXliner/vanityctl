@@ -77,8 +77,11 @@ Container labels are observations and may omit another owner's overlay.
 Registering the existing inputs adds operational knowledge without recreating
 containers. Validate the registry, inspect `agent-context NAME --json` and
 `status NAME --json`, then use `up NAME` only for an intended reconciliation.
-The existing app's auto-deployer can remain its deployment owner. Avoid enabling
-a second polling deployer just because the stack is now registered.
+The existing app's auto-deployer can remain its deployment owner. Never run
+two deployers for one service. If the existing deployer only fetches, builds
+and restarts, replace it with `vanityctl deploy init NAME` and remove it after
+the first built-in deploy succeeds. See
+[Git deployment](guide.md#git-deployment-and-automatic-deploys).
 
 ### Native processes and scheduled jobs
 

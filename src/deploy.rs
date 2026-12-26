@@ -9,13 +9,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
     backend::Backend,
     config::{ConfigPaths, expand_path},
-    model::{DeployTrigger, DeploymentRecord, Service},
+    model::{DeployRestart, DeployTrigger, DeploymentRecord, Service},
     runner::SharedRunner,
     state::StateStore,
 };
@@ -178,6 +179,11 @@ impl DeployCoordinator {
                 .as_deref()
                 .context("Git-backed service requires directory")?,
         )?;
+        let restart = service.deploy.as_ref().and_then(|d| d.restart.as_ref());
+        let watched_before = match restart {
+            Some(DeployRestart::WhenChanged(paths)) => Some(fingerprint(&directory, paths)),
+            _ => None,
+        };
         if !directory.join(".git").exists() {
             if directory.exists() && fs::read_dir(&directory)?.next().is_some() {
                 bail!(
@@ -236,6 +242,28 @@ impl DeployCoordinator {
         }
         write_log(log, "build/hooks succeeded; reconciling workload")?;
         backend.deploy(name, service).await?;
+        let restart_reason = match (restart, watched_before) {
+            (Some(DeployRestart::Always), _) => Some("deploy.restart is always".to_string()),
+            (Some(DeployRestart::WhenChanged(paths)), Some(before)) => {
+                let changed: Vec<&str> = paths
+                    .iter()
+                    .zip(before.iter().zip(fingerprint(&directory, paths)))
+                    .filter(|(_, (old, new))| *old != new)
+                    .map(|(path, _)| path.as_str())
+                    .collect();
+                if changed.is_empty() {
+                    write_log(log, "watched paths unchanged; leaving the process running")?;
+                    None
+                } else {
+                    Some(format!("changed: {}", changed.join(", ")))
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = restart_reason {
+            write_log(log, format!("restarting process ({reason})"))?;
+            backend.restart(name, service).await?;
+        }
         if let Some(deploy) = &service.deploy {
             for hook in &deploy.after {
                 run_logged(
@@ -260,6 +288,53 @@ impl DeployCoordinator {
             None => Some(std::time::Duration::from_secs(60)),
             _ => None,
         }
+    }
+}
+
+/// Content hash of each watched file or directory tree, `None` where missing.
+fn fingerprint(directory: &Path, paths: &[String]) -> Vec<Option<[u8; 32]>> {
+    paths
+        .iter()
+        .map(|path| {
+            let root = directory.join(path);
+            fs::symlink_metadata(&root).ok()?;
+            let mut hasher = Sha256::new();
+            hash_tree(&root, &root, &mut hasher);
+            Some(hasher.finalize().into())
+        })
+        .collect()
+}
+
+fn hash_tree(root: &Path, path: &Path, hasher: &mut Sha256) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    hasher.update(
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    if meta.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            hash_tree(root, &entry, hasher);
+        }
+    } else if meta.is_symlink() {
+        hasher.update(
+            fs::read_link(path)
+                .unwrap_or_default()
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+    } else {
+        hasher.update(fs::read(path).unwrap_or_default());
     }
 }
 

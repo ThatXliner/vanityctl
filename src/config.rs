@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{DeployTrigger, DnsConfig, Service, ServiceType};
+use crate::model::{DeployRestart, DeployTrigger, DnsConfig, Service, ServiceType};
 use crate::plugin::{PluginDefinition, PluginResolution, resolve_plugins};
 
 #[derive(Debug, Clone)]
@@ -396,6 +396,27 @@ fn validate_service_config(name: &str, svc: &Service) -> Result<()> {
             parse_duration(interval)
                 .with_context(|| format!("service {name}: invalid deploy poll interval"))?;
         }
+        match &deploy.restart {
+            Some(_) if svc.kind != ServiceType::Process => bail!(
+                "service {name}: deploy.restart is only valid for process services; docker and compose deploys already replace the workload"
+            ),
+            Some(DeployRestart::WhenChanged(paths)) if paths.is_empty() => {
+                bail!("service {name}: deploy.restart.when-changed needs at least one path")
+            }
+            Some(DeployRestart::WhenChanged(paths))
+                if paths
+                    .iter()
+                    .any(|p| Path::new(p).is_absolute() || p.split('/').any(|c| c == "..")) =>
+            {
+                bail!(
+                    "service {name}: deploy.restart.when-changed paths must be relative to the service directory"
+                )
+            }
+            _ => {}
+        }
+    }
+    if svc.source.is_some() && svc.directory.is_none() {
+        bail!("service {name}: source requires directory, the service's one Git checkout");
     }
     for value in svc.environment.values() {
         if value.contains("${") {

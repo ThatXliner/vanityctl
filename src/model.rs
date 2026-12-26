@@ -142,6 +142,60 @@ pub struct DeployConfig {
     pub build: Vec<String>,
     #[serde(default)]
     pub after: Vec<String>,
+    /// What a deploy does to a running native process after it rebuilds.
+    /// Only valid for `type: process`; unset behaves like `never`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<DeployRestart>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(from = "RestartSpelling", into = "RestartSpelling")]
+pub enum DeployRestart {
+    /// Leave the running process alone; it picks up new code on its next start.
+    Never,
+    /// Restart after every successful deploy.
+    Always,
+    /// Restart only when one of these paths (relative to the service
+    /// directory) differs between before the checkout and after the build.
+    WhenChanged(Vec<String>),
+}
+
+/// YAML spelling of [`DeployRestart`]: `always`, `never`, or `{ when-changed: [paths] }`.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RestartSpelling {
+    Word(RestartWord),
+    Watch {
+        #[serde(rename = "when-changed")]
+        when_changed: Vec<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RestartWord {
+    Never,
+    Always,
+}
+
+impl From<RestartSpelling> for DeployRestart {
+    fn from(spelling: RestartSpelling) -> Self {
+        match spelling {
+            RestartSpelling::Word(RestartWord::Never) => Self::Never,
+            RestartSpelling::Word(RestartWord::Always) => Self::Always,
+            RestartSpelling::Watch { when_changed } => Self::WhenChanged(when_changed),
+        }
+    }
+}
+
+impl From<DeployRestart> for RestartSpelling {
+    fn from(restart: DeployRestart) -> Self {
+        match restart {
+            DeployRestart::Never => Self::Word(RestartWord::Never),
+            DeployRestart::Always => Self::Word(RestartWord::Always),
+            DeployRestart::WhenChanged(when_changed) => Self::Watch { when_changed },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
