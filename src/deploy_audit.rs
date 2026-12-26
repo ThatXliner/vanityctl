@@ -184,21 +184,27 @@ fn deploy_target(
     if !(syncs_git(body) && acts_on_workload(body)) {
         return None;
     }
-    config
+    let others = config
         .services
         .iter()
-        .filter(|(name, _)| candidate.own_service.as_deref() != Some(name.as_str()))
-        .find(|(name, service)| {
-            let directory = service.directory.as_deref();
-            let expanded = directory.and_then(|d| expand_path(d).ok());
-            names_service(body, name)
-                || script
-                    .zip(expanded.as_deref())
-                    .is_some_and(|(script, dir)| script.starts_with(dir))
-                || directory.is_some_and(|d| mentions_path(body, d))
-                || expanded.is_some_and(|d| mentions_path(body, &d.to_string_lossy()))
+        .filter(|(name, _)| candidate.own_service.as_deref() != Some(name.as_str()));
+    if let Some((name, _)) = others.clone().find(|(name, _)| names_service(body, name)) {
+        return Some(name.clone());
+    }
+    // Otherwise the deepest Git checkout that holds the script or that the body
+    // names. A broad directory such as the home folder is not a checkout.
+    others
+        .filter_map(|(name, service)| {
+            let directory = service.directory.as_deref()?;
+            let expanded = expand_path(directory).ok()?;
+            let related = script.is_some_and(|script| script.starts_with(&expanded))
+                || mentions_path(body, directory)
+                || mentions_path(body, &expanded.to_string_lossy());
+            (related && expanded.join(".git").exists())
+                .then(|| (expanded.components().count(), name))
         })
-        .map(|(name, _)| name.clone())
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, name)| name.clone())
 }
 
 fn syncs_git(body: &str) -> bool {
