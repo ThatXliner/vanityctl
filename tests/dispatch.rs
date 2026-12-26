@@ -179,3 +179,25 @@ fn describe_normalizes_legacy_compose_file_to_effective_list() {
     );
     assert!(description.get("file").is_none());
 }
+
+#[tokio::test]
+async fn status_reports_auto_deploy_from_config_without_apply() {
+    let dir = tempdir().unwrap();
+    let paths = ConfigPaths::from_root(dir.path());
+    fs::write(
+        &paths.config,
+        format!(
+            "version: 1\nservices:\n  game:\n    type: process\n    command: ./run\n    directory: {}\n    source: {{ type: git, repo: r, branch: live }}\n    deploy: {{ auto: true, restart: always }}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let manager = Manager::new(paths, Arc::new(RecordingRunner::default())).unwrap();
+    let deployment = manager.status("game").await.unwrap().deployment.unwrap();
+    assert!(deployment.auto);
+    assert_eq!(deployment.branch, "live");
+
+    manager.set_auto_deploy("game", false).unwrap();
+    let deployment = manager.status("game").await.unwrap().deployment.unwrap();
+    assert!(!deployment.auto, "the runtime override wins until apply");
+}

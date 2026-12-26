@@ -186,10 +186,10 @@ struct DeployInitArgs {
     /// Shell command run in the checkout after reset, before build (repeatable)
     #[arg(long = "before", value_name = "CMD")]
     before: Vec<String>,
-    /// Build command run in the checkout (repeatable)
+    /// Build command run in the checkout (repeatable). Put anything the restarted process needs here.
     #[arg(long = "build", value_name = "CMD")]
     build: Vec<String>,
-    /// Command run after the workload is reconciled (repeatable)
+    /// Command run after the workload is reconciled and restarted, e.g. a health check (repeatable)
     #[arg(long = "after", value_name = "CMD")]
     after: Vec<String>,
     /// Process services only: whether a deploy restarts the running process
