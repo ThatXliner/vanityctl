@@ -154,3 +154,88 @@ async fn deployments_for_one_service_never_overlap() {
     assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
     assert_eq!(backend.max_inflight.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_command_past_its_timeout_is_killed_with_its_children() {
+    use vanityctl::runner::{CommandRunner, SystemRunner};
+    let dir = tempdir().unwrap();
+    let marker = dir.path().join("child-survived");
+    let started = std::time::Instant::now();
+    let error = SystemRunner
+        .run_with_timeout(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!("(sleep 2; touch {}) & sleep 30", marker.display()),
+            ],
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!marker.exists(), "the background child was not killed");
+}
+
+#[test]
+fn remote_lookup_uses_the_checkouts_git_config() {
+    let dir = tempdir().unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    let upstream = dir.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q", "-b", "main"]);
+    git(
+        &upstream,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    let checkout = dir.path().join("checkout");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            &format!("file://{}", upstream.display()),
+            "checkout",
+        ],
+    );
+    // Only the checkout knows how to reach this URL, as only prawn's checkout
+    // knows to use the `store` credential helper on big-mac.
+    git(
+        &checkout,
+        &[
+            "config",
+            &format!("url.file://{}.insteadOf", upstream.display()),
+            "https://example.invalid/app.git",
+        ],
+    );
+    let service: Service = serde_yaml::from_str(&format!(
+        "type: docker\nimage: x\ndirectory: {}\nsource: {{ type: git, repo: 'https://example.invalid/app.git' }}\n",
+        checkout.display()
+    ))
+    .unwrap();
+    let paths = ConfigPaths::from_root(dir.path().join("vanity"));
+    let state = Arc::new(StateStore::load(&paths).unwrap());
+    let coordinator =
+        DeployCoordinator::new(Arc::new(vanityctl::runner::SystemRunner), state, paths);
+    assert_eq!(coordinator.remote_commit(&service).unwrap().len(), 40);
+}

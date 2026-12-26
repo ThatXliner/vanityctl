@@ -419,6 +419,14 @@ the latest commit that hostd sees. A failed commit is recorded and is not
 retried. To deploy it again, fix the cause and run `--retry`, or push a newer
 commit. A failed fetch is logged as an event, and the next poll tries again.
 
+hostd runs Git without a terminal. Once the checkout exists, `git ls-remote`
+runs inside it, so the checkout's own Git settings apply. For a private
+repository, configure a credential helper that never prompts. One option is
+`git config credential.helper store` with the token in `~/.git-credentials`.
+The macOS `osxkeychain` helper can wait on a keychain dialog that nobody
+answers. vanityctl stops `git ls-remote` after 60 seconds and `git clone` or
+`git fetch` after 15 minutes, records the failure, and polls again later.
+
 `auto-enable` and `auto-disable` are runtime overrides. `apply` restores
 `deploy.auto` from YAML. The webhook and GitHub trigger types are reserved in
 the model. V0 rejects them until signature verification and repository and
