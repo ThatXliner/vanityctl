@@ -2,6 +2,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -64,6 +65,17 @@ impl BackendSet {
             }
         }
     }
+
+    pub(crate) fn shared(&self, kind: &ServiceType) -> Arc<dyn Backend> {
+        match kind {
+            ServiceType::Docker => Arc::new(self.docker.clone()),
+            ServiceType::Compose => Arc::new(self.compose.clone()),
+            ServiceType::Process | ServiceType::Job => Arc::new(self.launchd.clone()),
+            ServiceType::Plugin => {
+                unreachable!("plugin declarations are resolved before backend dispatch")
+            }
+        }
+    }
 }
 
 fn base_status(name: &str, service: &Service, state: RuntimeState) -> ServiceStatus {
@@ -83,6 +95,7 @@ fn base_status(name: &str, service: &Service, state: RuntimeState) -> ServiceSta
     }
 }
 
+#[derive(Clone)]
 pub struct DockerBackend {
     runner: SharedRunner,
 }
@@ -304,6 +317,7 @@ impl Backend for DockerBackend {
     }
 }
 
+#[derive(Clone)]
 pub struct ComposeBackend {
     runner: SharedRunner,
     paths: ConfigPaths,
@@ -518,6 +532,7 @@ impl Backend for ComposeBackend {
     }
 }
 
+#[derive(Clone)]
 pub struct LaunchdBackend {
     runner: SharedRunner,
     paths: ConfigPaths,

@@ -52,8 +52,8 @@ config.yaml + services/*.yaml
 
 V0 implements validated YAML, Docker containers, existing Compose projects,
 launchd processes/jobs on macOS, unified lifecycle/log/status operations, idempotent
-apply, Git deployment with per-service locking and polling, JSON state/history,
-Cloudflare A/AAAA/CNAME reconciliation, doctor/agent context, and a read-mostly
+apply, Git deployment with cancellable builds and per-service publishing,
+JSON state/history, Cloudflare A/AAAA/CNAME reconciliation, doctor/agent context, and a read-mostly
 dashboard. Linux/systemd, webhook receivers, rolling/blue-green deployment, reverse
 proxy/TLS, dashboard config editing, and multi-host orchestration are deferred.
 

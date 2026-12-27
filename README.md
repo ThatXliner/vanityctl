@@ -53,7 +53,9 @@ vanityctl restart my-app
 
 To deploy a service automatically whenever its Git branch changes, run
 `vanityctl deploy init my-app --repo URL`. It shows a plan, and `--execute`
-writes it. See [Git deployment](docs/guide.md#git-deployment-and-automatic-deploys).
+writes it. Newer commits stop running build hooks. The latest commit waits
+for any active Git command or publish phase to finish. See
+[Git deployment](docs/guide.md#git-deployment-and-automatic-deploys).
 
 For agents, `discover QUERY --json` finds existing workloads and
 `agent-context NAME --json` supplies focused metadata and next commands.

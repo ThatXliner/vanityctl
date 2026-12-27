@@ -1,16 +1,25 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
-    path::Path,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use rustix::{
+    fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat, unlinkat},
+    io::Errno,
+};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -25,7 +34,42 @@ pub struct DeployCoordinator {
     runner: SharedRunner,
     state: Arc<StateStore>,
     paths: ConfigPaths,
-    locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    queues: StdMutex<HashMap<String, Arc<DeployQueue>>>,
+}
+
+#[derive(Default)]
+struct DeployQueue {
+    // Serialize remote lookups so an earlier observation cannot arrive late.
+    lookup: Mutex<()>,
+    work: StdMutex<DeployWork>,
+}
+
+#[derive(Default)]
+struct DeployWork {
+    active: Option<ActiveDeployment>,
+    pending: Option<DeployRequest>,
+}
+
+struct ActiveDeployment {
+    commit: String,
+    // Taken at the publish cutoff under the same lock used to supersede.
+    supersede: Option<watch::Sender<Option<String>>>,
+}
+
+type DeployReply = oneshot::Sender<Result<DeploymentRecord, String>>;
+
+struct DeployRequest {
+    service: Service,
+    backend: Arc<dyn Backend>,
+    commit: String,
+    trigger: String,
+    retry: bool,
+    replies: Vec<DeployReply>,
+}
+
+struct PreparedDeployment {
+    directory: PathBuf,
+    running: Option<BTreeMap<String, String>>,
 }
 
 impl DeployCoordinator {
@@ -34,16 +78,8 @@ impl DeployCoordinator {
             runner,
             state,
             paths,
-            locks: StdMutex::new(HashMap::new()),
+            queues: StdMutex::new(HashMap::new()),
         }
-    }
-    fn lock(&self, name: &str) -> Arc<Mutex<()>> {
-        self.locks
-            .lock()
-            .unwrap()
-            .entry(name.into())
-            .or_default()
-            .clone()
     }
 
     pub fn remote_commit(&self, service: &Service) -> Result<String> {
@@ -66,34 +102,188 @@ impl DeployCoordinator {
     }
 
     pub async fn deploy(
-        &self,
+        self: &Arc<Self>,
         name: &str,
-        service: &Service,
-        backend: &dyn Backend,
+        service: Service,
+        backend: Arc<dyn Backend>,
         trigger: &str,
         retry: bool,
     ) -> Result<DeploymentRecord> {
-        let lock = self.lock(name);
-        let _guard = lock.lock().await;
-        let source = service
-            .source
-            .as_ref()
-            .context("service has no Git source")?;
-        let commit = self.remote_commit(service)?;
-        if !retry
-            && self
-                .state
-                .snapshot()
-                .services
-                .get(name)
-                .and_then(|s| s.failed_commit.as_ref())
-                == Some(&commit)
+        let (reply, result) = oneshot::channel();
+        self.enqueue(name, service, backend, trigger, retry, Some(reply))
+            .await?;
+        result
+            .await
+            .context("deployment worker stopped")?
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Observe the branch and schedule work without waiting for deployment.
+    pub async fn poll(
+        self: &Arc<Self>,
+        name: &str,
+        service: Service,
+        backend: Arc<dyn Backend>,
+    ) -> Result<()> {
+        self.enqueue(name, service, backend, "git-poll", false, None)
+            .await
+    }
+
+    async fn enqueue(
+        self: &Arc<Self>,
+        name: &str,
+        service: Service,
+        backend: Arc<dyn Backend>,
+        trigger: &str,
+        retry: bool,
+        reply: Option<DeployReply>,
+    ) -> Result<()> {
+        let queue = self
+            .queues
+            .lock()
+            .unwrap()
+            .entry(name.into())
+            .or_default()
+            .clone();
+        let _lookup = queue.lookup.lock().await;
+        let commit = {
+            let coordinator = self.clone();
+            let service = service.clone();
+            tokio::task::spawn_blocking(move || coordinator.remote_commit(&service)).await??
+        };
+
+        let mut work = queue.work.lock().unwrap();
+        let start_worker = work.active.is_none() && work.pending.is_none();
+        if let Some(active) = &work.active
+            && commit != active.commit
+            && let Some(supersede) = &active.supersede
         {
-            bail!(
-                "commit {} already failed; use --retry or push a newer commit",
-                short(&commit)
-            );
+            supersede.send_if_modified(|replacement| {
+                if replacement.is_some() {
+                    return false;
+                }
+                *replacement = Some(commit.clone());
+                true
+            });
         }
+
+        if let Some(pending) = &mut work.pending
+            && commit == pending.commit
+        {
+            if let Some(reply) = reply {
+                if pending.replies.is_empty() {
+                    pending.trigger = trigger.into();
+                    pending.service = service;
+                    pending.backend = backend;
+                }
+                pending.retry |= retry;
+                pending.replies.push(reply);
+            }
+            return Ok(());
+        }
+        if let Some(skipped) = work.pending.take() {
+            for reply in skipped.replies {
+                let _ = reply.send(Err(format!(
+                    "commit {} was superseded by {commit} before deployment started",
+                    short(&skipped.commit)
+                )));
+            }
+        }
+        if reply.is_none()
+            && let Some(active) = &work.active
+            && commit == active.commit
+            && active
+                .supersede
+                .as_ref()
+                .is_none_or(|sender| sender.borrow().is_none())
+        {
+            return Ok(());
+        }
+        work.pending = Some(DeployRequest {
+            service,
+            backend,
+            commit,
+            trigger: trigger.into(),
+            retry,
+            replies: reply.into_iter().collect(),
+        });
+        drop(work);
+        if start_worker {
+            let coordinator = self.clone();
+            let name = name.to_owned();
+            let queue = queue.clone();
+            tokio::spawn(async move { coordinator.run_queued(&name, &queue).await });
+        }
+        Ok(())
+    }
+
+    async fn run_queued(self: &Arc<Self>, name: &str, queue: &DeployQueue) {
+        loop {
+            let (request, superseded) = {
+                let mut work = queue.work.lock().unwrap();
+                let Some(request) = work.pending.take() else {
+                    work.active = None;
+                    return;
+                };
+                let (supersede, superseded) = watch::channel(None);
+                work.active = Some(ActiveDeployment {
+                    commit: request.commit.clone(),
+                    supersede: Some(supersede),
+                });
+                (request, superseded)
+            };
+
+            let state = self.state.snapshot();
+            let service = state.services.get(name);
+            let failed = service.and_then(|s| s.failed_commit.as_deref());
+            let deployed = service.and_then(|s| s.deployment.deployed_commit.as_deref());
+            let commit = Some(request.commit.as_str());
+            let automatic = request.replies.is_empty();
+            if automatic && (commit == deployed || commit == failed) {
+                continue;
+            }
+            let result = if !request.retry && commit == failed {
+                Err(anyhow::anyhow!(
+                    "commit {} already failed; use --retry or push a newer commit",
+                    short(&request.commit)
+                ))
+            } else {
+                self.run_deployment(name, queue, &request, &superseded)
+                    .await
+            };
+            if automatic && let Err(error) = &result {
+                let _ = self.state.event(
+                    "deployment",
+                    Some(name),
+                    format!("deploy failed: {error:#}"),
+                );
+            }
+            for reply in request.replies {
+                let _ = reply.send(
+                    result
+                        .as_ref()
+                        .cloned()
+                        .map_err(|error| format!("{error:#}")),
+                );
+            }
+        }
+    }
+
+    async fn run_deployment(
+        self: &Arc<Self>,
+        name: &str,
+        queue: &DeployQueue,
+        request: &DeployRequest,
+        superseded: &watch::Receiver<Option<String>>,
+    ) -> Result<DeploymentRecord> {
+        let DeployRequest {
+            service,
+            backend,
+            commit,
+            trigger,
+            ..
+        } = request;
+        let source = service.source.as_ref().unwrap();
         let id = Uuid::new_v4().to_string();
         let log_path = self
             .paths
@@ -113,16 +303,58 @@ impl DeployCoordinator {
             format!(
                 "deploy {name} {}@{} ({trigger})",
                 source.branch,
-                short(&commit)
+                short(commit)
             ),
         )?;
         let started_at = Utc::now();
         let started = Instant::now();
-        let result = self.execute(name, service, backend, &commit, &log).await;
-        let status = if result.is_ok() { "success" } else { "failed" }.to_string();
-        if let Err(error) = &result {
+        let commands = BuildCommands {
+            runner: &self.runner,
+            log: &log,
+            superseded,
+        };
+        let prepared = self.prepare(name, service, commit, &commands).await;
+        let superseded_by = {
+            let mut work = queue.work.lock().unwrap();
+            let sender = work.active.as_mut().unwrap().supersede.take().unwrap();
+            sender.borrow().clone()
+        };
+        let result = match prepared {
+            Ok(prepared) if superseded_by.is_none() => {
+                // Backend reconcile and restart can invoke blocking system commands.
+                let runtime = tokio::runtime::Handle::current();
+                let coordinator = self.clone();
+                let (name, service, backend, log) = (
+                    name.to_owned(),
+                    service.clone(),
+                    backend.clone(),
+                    log.clone(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    runtime.block_on(coordinator.publish(
+                        &name,
+                        &service,
+                        backend.as_ref(),
+                        prepared,
+                        &log,
+                    ))
+                })
+                .await
+                .context("publish worker stopped")
+                .and_then(|result| result)
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let status = if let Some(replacement) = &superseded_by {
+            write_log(&log, format!("superseded by {replacement}"))?;
+            "superseded"
+        } else if let Err(error) = &result {
             write_log(&log, format!("ERROR: {error:#}"))?;
-        }
+            "failed"
+        } else {
+            "success"
+        };
         let record = DeploymentRecord {
             id,
             service: name.into(),
@@ -132,9 +364,14 @@ impl DeployCoordinator {
             started_at,
             finished_at: Utc::now(),
             duration_ms: started.elapsed().as_millis() as u64,
-            status: status.clone(),
+            status: status.into(),
             log_file: log_path.display().to_string(),
-            error: result.as_ref().err().map(|e| format!("{e:#}")),
+            error: result
+                .as_ref()
+                .err()
+                .filter(|_| superseded_by.is_none())
+                .map(|e| format!("{e:#}")),
+            superseded_by: superseded_by.clone(),
         };
         self.state.update(|state| {
             let svc = state.services.entry(name.into()).or_default();
@@ -142,33 +379,39 @@ impl DeployCoordinator {
                 .auto_deploy_override
                 .unwrap_or_else(|| service.deploy.as_ref().map(|d| d.auto).unwrap_or(false));
             svc.deployment.branch = source.branch.clone();
-            svc.deployment.remote_commit = Some(commit.clone());
+            svc.deployment.remote_commit =
+                Some(superseded_by.clone().unwrap_or_else(|| commit.clone()));
             svc.deployment.last_deployment = Some(record.finished_at);
-            svc.deployment.status = Some(status.clone());
-            if result.is_ok() {
-                svc.deployment.deployed_commit = Some(commit.clone());
-                svc.failed_commit = None;
-            } else {
-                svc.failed_commit = Some(commit.clone());
+            svc.deployment.status = Some(status.into());
+            match status {
+                "success" => {
+                    svc.deployment.deployed_commit = Some(commit.clone());
+                    svc.failed_commit = None;
+                }
+                "failed" => svc.failed_commit = Some(commit.clone()),
+                _ => {}
             }
             svc.deployments.push(record.clone());
         })?;
         self.state.event(
             "deployment",
             Some(name),
-            format!("deployment {status} ({})", short(&commit)),
+            format!("deployment {status} ({})", short(commit)),
         )?;
-        result.map(|_| record)
+        if superseded_by.is_some() {
+            Ok(record)
+        } else {
+            result.map(|_| record)
+        }
     }
 
-    async fn execute(
+    async fn prepare(
         &self,
         name: &str,
         service: &Service,
-        backend: &dyn Backend,
         commit: &str,
-        log: &Arc<StdMutex<fs::File>>,
-    ) -> Result<()> {
+        commands: &BuildCommands<'_>,
+    ) -> Result<PreparedDeployment> {
         let source = service.source.as_ref().unwrap();
         let directory = expand_path(
             service
@@ -176,6 +419,10 @@ impl DeployCoordinator {
                 .as_deref()
                 .context("Git-backed service requires directory")?,
         )?;
+        commands.check_current()?;
+        let git_path = directory.join(".git");
+        let log = commands.log.clone();
+        tokio::task::spawn_blocking(move || remove_stale_git_locks(&git_path, &log)).await??;
         let restart = service.deploy.as_ref().and_then(|d| d.restart.as_ref());
         let running = match restart {
             Some(DeployRestart::WhenChanged(paths)) => {
@@ -193,54 +440,65 @@ impl DeployCoordinator {
             if let Some(parent) = directory.parent() {
                 fs::create_dir_all(parent)?;
             }
-            run_logged_within(
-                &self.runner,
-                log,
-                "git",
-                &[
-                    "clone".into(),
-                    "--branch".into(),
-                    source.branch.clone(),
-                    source.repo.clone(),
-                    directory.display().to_string(),
-                ],
-                None,
-                TRANSFER_TIMEOUT,
-            )?;
+            commands
+                .git(
+                    &[
+                        "clone".into(),
+                        "--branch".into(),
+                        source.branch.clone(),
+                        source.repo.clone(),
+                        directory.display().to_string(),
+                    ],
+                    None,
+                    Some(TRANSFER_TIMEOUT),
+                )
+                .await?;
         }
-        run_logged_within(
-            &self.runner,
-            log,
-            "git",
-            &["fetch".into(), "origin".into(), source.branch.clone()],
-            Some(&directory),
-            TRANSFER_TIMEOUT,
-        )?;
-        run_logged(
-            &self.runner,
-            log,
-            "git",
-            &["checkout".into(), source.branch.clone()],
-            Some(&directory),
-        )?;
-        run_logged(
-            &self.runner,
-            log,
-            "git",
-            &["reset".into(), "--hard".into(), commit.into()],
-            Some(&directory),
-        )?;
+        // Keep fetch from leaving a detached maintenance process in the checkout.
+        commands
+            .git(
+                &[
+                    "fetch".into(),
+                    "--no-auto-gc".into(),
+                    "origin".into(),
+                    source.branch.clone(),
+                ],
+                Some(&directory),
+                Some(TRANSFER_TIMEOUT),
+            )
+            .await?;
+        commands
+            .git(
+                &["checkout".into(), source.branch.clone()],
+                Some(&directory),
+                None,
+            )
+            .await?;
+        commands
+            .git(
+                &["reset".into(), "--hard".into(), commit.into()],
+                Some(&directory),
+                None,
+            )
+            .await?;
         if let Some(deploy) = &service.deploy {
             for hook in deploy.before.iter().chain(deploy.build.iter()) {
-                run_logged(
-                    &self.runner,
-                    log,
-                    "/bin/sh",
-                    &["-lc".into(), hook.clone()],
-                    Some(&directory),
-                )?;
+                commands.hook(hook, &directory).await?;
             }
         }
+        Ok(PreparedDeployment { directory, running })
+    }
+
+    async fn publish(
+        &self,
+        name: &str,
+        service: &Service,
+        backend: &dyn Backend,
+        prepared: PreparedDeployment,
+        log: &Arc<StdMutex<fs::File>>,
+    ) -> Result<()> {
+        let PreparedDeployment { directory, running } = prepared;
+        let restart = service.deploy.as_ref().and_then(|d| d.restart.as_ref());
         write_log(log, "build/hooks succeeded; reconciling workload")?;
         backend.deploy(name, service).await?;
         let restart_reason = match (restart, &running) {
@@ -437,17 +695,143 @@ fn run_logged(
     log_output(log, &output)
 }
 
-fn run_logged_within(
-    runner: &SharedRunner,
+struct BuildCommands<'a> {
+    runner: &'a SharedRunner,
+    log: &'a Arc<StdMutex<fs::File>>,
+    superseded: &'a watch::Receiver<Option<String>>,
+}
+
+impl BuildCommands<'_> {
+    async fn git(
+        &self,
+        args: &[String],
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        // Git must finish its transaction before supersession can take effect.
+        self.run("git", args, cwd, timeout, None).await
+    }
+
+    async fn hook(&self, hook: &str, cwd: &Path) -> Result<()> {
+        self.run(
+            "/bin/sh",
+            &["-lc".into(), hook.into()],
+            Some(cwd),
+            None,
+            Some(self.superseded),
+        )
+        .await
+    }
+
+    fn check_current(&self) -> Result<()> {
+        if self.superseded.borrow().is_some() {
+            bail!("deployment superseded");
+        }
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+        cancellation: Option<&watch::Receiver<Option<String>>>,
+    ) -> Result<()> {
+        self.check_current()?;
+        write_log(self.log, format!("$ {program} {}", args.join(" ")))?;
+        let output = self
+            .runner
+            .clone()
+            .run_for_deploy(program, args, cwd, timeout, cancellation)
+            .await?;
+        log_output(self.log, &output)
+    }
+}
+
+fn remove_stale_git_locks(git_path: &Path, log: &Arc<StdMutex<fs::File>>) -> Result<()> {
+    let Some(git) = open_git_directory(CWD, git_path)
+        .with_context(|| format!("open {} for lock cleanup", git_path.display()))?
+    else {
+        return Ok(());
+    };
+    for name in [
+        "index.lock",
+        "HEAD.lock",
+        "ORIG_HEAD.lock",
+        "FETCH_HEAD.lock",
+        "packed-refs.lock",
+        "shallow.lock",
+        "config.lock",
+    ] {
+        remove_git_lock(&git, git_path, OsStr::new(name), log)?;
+    }
+    if let Some(refs) = open_git_directory(&git, "refs")? {
+        remove_ref_locks(&refs, &git_path.join("refs"), log)?;
+    }
+    if let Some(logs) = open_git_directory(&git, "logs")? {
+        let logs_path = git_path.join("logs");
+        remove_git_lock(&logs, &logs_path, OsStr::new("HEAD.lock"), log)?;
+        if let Some(refs) = open_git_directory(&logs, "refs")? {
+            remove_ref_locks(&refs, &logs_path.join("refs"), log)?;
+        }
+    }
+    Ok(())
+}
+
+// Open .git and each descendant directory without following symlinks.
+fn open_git_directory(
+    parent: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> rustix::io::Result<Option<OwnedFd>> {
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_ref_locks(dir: &OwnedFd, path: &Path, log: &Arc<StdMutex<fs::File>>) -> Result<()> {
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name);
+        if name.as_bytes().ends_with(b".lock") {
+            remove_git_lock(dir, path, name, log)?;
+        } else if let Some(child) = open_git_directory(dir, name)? {
+            remove_ref_locks(&child, &path.join(name), log)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_git_lock(
+    dir: &OwnedFd,
+    path: &Path,
+    name: &OsStr,
     log: &Arc<StdMutex<fs::File>>,
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    timeout: Duration,
 ) -> Result<()> {
-    write_log(log, format!("$ {program} {}", args.join(" ")))?;
-    let output = runner.run_with_timeout(program, args, cwd, timeout)?;
-    log_output(log, &output)
+    let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(()),
+        result => result.with_context(|| format!("inspect {}", path.join(name).display()))?,
+    };
+    if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+        unlinkat(dir, name, AtFlags::empty())
+            .with_context(|| format!("remove stale Git lock {}", path.join(name).display()))?;
+        write_log(
+            log,
+            format!("removed stale Git lock {}", path.join(name).display()),
+        )?;
+    }
+    Ok(())
 }
 
 fn log_output(log: &Arc<StdMutex<fs::File>>, output: &CommandOutput) -> Result<()> {

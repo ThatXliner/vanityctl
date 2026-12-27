@@ -1,4 +1,5 @@
 use std::{
+    future::pending,
     io::Read,
     os::unix::process::CommandExt,
     path::Path,
@@ -8,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use tokio::{io::AsyncReadExt, sync::watch};
 
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -17,7 +20,8 @@ pub struct CommandOutput {
     pub code: i32,
 }
 
-pub trait CommandRunner: Send + Sync {
+#[async_trait]
+pub trait CommandRunner: Send + Sync + 'static {
     fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> Result<CommandOutput>;
 
     /// Like `run`, but gives up after `timeout`. Use it for network calls that
@@ -31,11 +35,28 @@ pub trait CommandRunner: Send + Sync {
     ) -> Result<CommandOutput> {
         self.run(program, args, cwd)
     }
+
+    async fn run_for_deploy(
+        self: Arc<Self>,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+        _superseded: Option<&watch::Receiver<Option<String>>>,
+    ) -> Result<CommandOutput> {
+        let (program, args, cwd) = (program.to_owned(), args.to_vec(), cwd.map(Path::to_owned));
+        tokio::task::spawn_blocking(move || match timeout {
+            Some(timeout) => self.run_with_timeout(&program, &args, cwd.as_deref(), timeout),
+            None => self.run(&program, &args, cwd.as_deref()),
+        })
+        .await?
+    }
 }
 
 #[derive(Default)]
 pub struct SystemRunner;
 
+#[async_trait]
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: Option<&Path>) -> Result<CommandOutput> {
         let mut command = Command::new(program);
@@ -117,6 +138,88 @@ impl CommandRunner for SystemRunner {
             );
         }
         Ok(result)
+    }
+
+    async fn run_for_deploy(
+        self: Arc<Self>,
+        program: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+        superseded: Option<&watch::Receiver<Option<String>>>,
+    ) -> Result<CommandOutput> {
+        let mut superseded = superseded.cloned();
+        if superseded
+            .as_ref()
+            .is_some_and(|signal| signal.borrow().is_some())
+        {
+            bail!("deployment superseded");
+        }
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command.spawn().with_context(|| format!("run {program}"))?;
+        let group = child.id().unwrap() as libc::pid_t;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let output = async {
+            // Keep the group leader unreaped while descendants still hold a pipe.
+            tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
+            child.wait().await
+        };
+        let deadline = async {
+            match timeout {
+                Some(timeout) => tokio::time::sleep(timeout).await,
+                None => pending().await,
+            }
+        };
+        let cancellation = async {
+            match &mut superseded {
+                Some(signal) => {
+                    let _ = signal.wait_for(Option::is_some).await;
+                }
+                None => pending().await,
+            }
+        };
+        let interrupted = tokio::select! {
+            biased;
+            _ = cancellation => anyhow!("deployment superseded"),
+            _ = deadline => anyhow!(
+                "{} {} timed out after {}s",
+                program, args.join(" "), timeout.unwrap().as_secs()
+            ),
+            result = output => match result {
+                Ok(status) => {
+                    let output = CommandOutput {
+                        stdout: String::from_utf8_lossy(&out).into_owned(),
+                        stderr: String::from_utf8_lossy(&err).into_owned(),
+                        code: status.code().unwrap_or(-1),
+                    };
+                    if !status.success() {
+                        bail!("{} {} failed ({}): {}", program, args.join(" "), output.code, output.stderr.trim());
+                    }
+                    return Ok(output);
+                }
+                Err(error) => anyhow!(error).context(format!("run {program}")),
+            },
+        };
+        // Give Git a chance to remove lockfiles and incomplete clones. Kill
+        // the whole group even if the leader exited or a child ignored TERM.
+        unsafe { libc::killpg(group, libc::SIGTERM) };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        child.wait().await.context("reap interrupted command")?;
+        Err(interrupted)
     }
 }
 
