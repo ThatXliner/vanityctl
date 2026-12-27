@@ -418,12 +418,17 @@ vanityctl deploy auto-disable billion
 ```
 
 Polling uses `git ls-remote` and continues during a deploy. When a poll or a
-manual deploy sees a newer branch tip, it supersedes work still fetching,
-checking out, or running the `before` or `build` hooks. hostd stops the active
-command and its process group before starting the latest pending commit. Once
+manual deploy sees a newer branch tip, hostd stops any running `before` or
+`build` hook and its process group. If a Git command is running, hostd lets it
+finish or reach its timeout, then skips the remaining build steps. Once
 workload reconciliation begins, it finishes publishing, including any restart
-and `after` hooks, before the next deploy starts. Each service publishes one
-deploy at a time.
+and `after` hooks, before the next deploy starts. hostd keeps only the latest
+pending commit for each service.
+
+Before updating the checkout, hostd removes and logs stale lock files in its
+`.git` directory that a timeout or crash may have left behind. The deploy
+directory belongs to vanityctl. During a deploy, run manual Git commands in a
+separate checkout so hostd can safely clean up these locks.
 
 Deploy history records the stopped deploy as `superseded`, with the replacement
 commit in `supersededBy` and in the log. Status shows the latest completed

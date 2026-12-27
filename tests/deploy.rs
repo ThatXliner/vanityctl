@@ -1,6 +1,7 @@
 use std::{
     fs,
-    path::Path,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
@@ -140,6 +141,7 @@ async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
 struct HookRunner {
     recording: RecordingRunner,
     system: Arc<SystemRunner>,
+    fake_fetch: Option<&'static str>,
 }
 
 #[async_trait]
@@ -154,9 +156,24 @@ impl CommandRunner for HookRunner {
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
-        superseded: &watch::Receiver<Option<String>>,
+        superseded: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<CommandOutput> {
-        if program == "/bin/sh" {
+        if program == "git"
+            && args.first().is_some_and(|arg| arg == "fetch")
+            && let Some(script) = self.fake_fetch
+        {
+            self.run(program, args, cwd)?;
+            self.system
+                .clone()
+                .run_for_deploy(
+                    "/bin/sh",
+                    &["-c".into(), script.into()],
+                    cwd,
+                    timeout,
+                    superseded,
+                )
+                .await
+        } else if program == "/bin/sh" {
             self.system
                 .clone()
                 .run_for_deploy(program, args, cwd, timeout, superseded)
@@ -266,6 +283,76 @@ wait
     assert_eq!(history[1].commit.as_deref(), Some(second.as_str()));
     assert_eq!(history[1].trigger, "git-poll");
     assert_eq!(history[1].status, "success");
+}
+
+#[tokio::test]
+async fn superseding_during_git_waits_for_the_current_step() {
+    let (_dir, paths, service, _, state) = fixture();
+    let checkout = PathBuf::from(service.directory.as_ref().unwrap());
+    let runner = Arc::new(HookRunner {
+        fake_fetch: Some(
+            r#"
+[ ! -f fetch-started ] || exit 0
+touch fetch-started
+for i in $(seq 1 200); do
+    if [ -f release-fetch ]; then
+        touch fetch-finished
+        exit 0
+    fi
+    sleep 0.05
+done
+exit 1
+"#,
+        ),
+        ..HookRunner::default()
+    });
+    let first = set_remote(&runner.recording, "a");
+    let coordinator = Arc::new(DeployCoordinator::new(runner.clone(), state.clone(), paths));
+    let backend = Arc::new(MockBackend::new(false));
+    coordinator
+        .poll("web", service.clone(), backend.clone())
+        .await
+        .unwrap();
+    wait_for(|| checkout.join("fetch-started").exists().then_some(())).await;
+
+    let latest = set_remote(&runner.recording, "b");
+    coordinator
+        .poll("web", service, backend.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let during_fetch = state.snapshot();
+    fs::write(checkout.join("release-fetch"), "").unwrap();
+    assert!(
+        during_fetch
+            .services
+            .get("web")
+            .is_none_or(|svc| svc.deployments.is_empty())
+    );
+
+    let history = wait_for(|| {
+        let state = state.snapshot();
+        let history = &state.services.get("web")?.deployments;
+        (history.len() == 2).then(|| history.clone())
+    })
+    .await;
+    assert!(
+        checkout.join("fetch-finished").exists(),
+        "the first fetch must finish"
+    );
+    assert_eq!(history[0].commit.as_deref(), Some(first.as_str()));
+    assert_eq!(history[0].status, "superseded");
+    assert_eq!(history[1].commit.as_deref(), Some(latest.as_str()));
+    assert_eq!(history[1].status, "success");
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    let calls = runner.recording.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, args)| args[0] == "checkout")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -394,18 +481,17 @@ fn a_command_past_its_timeout_is_killed_with_its_children() {
     assert!(!marker.exists(), "the background child was not killed");
 }
 
-#[test]
-fn remote_lookup_uses_the_checkouts_git_config() {
-    let dir = tempdir().unwrap();
-    let git = |cwd: &std::path::Path, args: &[&str]| {
-        let status = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    };
-    let upstream = dir.path().join("upstream");
+fn git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn git_checkout(root: &Path) -> (PathBuf, PathBuf) {
+    let upstream = root.join("upstream");
     fs::create_dir_all(&upstream).unwrap();
     git(&upstream, &["init", "-q", "-b", "main"]);
     git(
@@ -424,9 +510,9 @@ fn remote_lookup_uses_the_checkouts_git_config() {
             "init",
         ],
     );
-    let checkout = dir.path().join("checkout");
+    let checkout = root.join("checkout");
     git(
-        dir.path(),
+        root,
         &[
             "clone",
             "-q",
@@ -434,6 +520,74 @@ fn remote_lookup_uses_the_checkouts_git_config() {
             "checkout",
         ],
     );
+    (upstream, checkout)
+}
+
+#[tokio::test]
+async fn deploy_removes_stale_git_locks_without_following_symlinks() {
+    let dir = tempdir().unwrap();
+    let (upstream, checkout) = git_checkout(dir.path());
+    let git_dir = checkout.join(".git");
+    let locks = [
+        "index.lock",
+        "HEAD.lock",
+        "ORIG_HEAD.lock",
+        "FETCH_HEAD.lock",
+        "config.lock",
+        "shallow.lock",
+        "packed-refs.lock",
+        "refs/heads/old.lock",
+        "logs/refs/heads/old.lock",
+    ];
+    for lock in locks {
+        let path = git_dir.join(lock);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "stale").unwrap();
+    }
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.lock"), "outside the checkout").unwrap();
+    symlink(&outside, git_dir.join("logs/refs/external")).unwrap();
+
+    let service: Service = serde_yaml::from_str(&format!(
+        "type: docker\nimage: x\ndirectory: {}\nsource: {{ type: git, repo: 'file://{}' }}\n",
+        checkout.display(),
+        upstream.display()
+    ))
+    .unwrap();
+    let paths = ConfigPaths::from_root(dir.path().join("vanity"));
+    let state = Arc::new(StateStore::load(&paths).unwrap());
+    let coordinator = Arc::new(DeployCoordinator::new(Arc::new(SystemRunner), state, paths));
+    let record = coordinator
+        .deploy(
+            "web",
+            service,
+            Arc::new(MockBackend::new(false)),
+            "manual",
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(record.status, "success");
+    let log = fs::read_to_string(record.log_file).unwrap();
+    for lock in locks {
+        assert!(!git_dir.join(lock).exists());
+        assert!(log.contains(&format!(
+            "removed stale Git lock {}",
+            git_dir.join(lock).display()
+        )));
+    }
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.lock")).unwrap(),
+        "outside the checkout"
+    );
+}
+
+#[test]
+fn remote_lookup_uses_the_checkouts_git_config() {
+    let dir = tempdir().unwrap();
+    let (upstream, checkout) = git_checkout(dir.path());
     // Only the checkout knows how to reach this URL, as only prawn's checkout
     // knows to use the `store` credential helper on big-mac.
     git(

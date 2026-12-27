@@ -1,7 +1,12 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Write,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -9,6 +14,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use rustix::{
+    fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat, unlinkat},
+    io::Errno,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, oneshot, watch};
 use uuid::Uuid;
@@ -410,6 +419,10 @@ impl DeployCoordinator {
                 .as_deref()
                 .context("Git-backed service requires directory")?,
         )?;
+        commands.check_current()?;
+        let git_path = directory.join(".git");
+        let log = commands.log.clone();
+        tokio::task::spawn_blocking(move || remove_stale_git_locks(&git_path, &log)).await??;
         let restart = service.deploy.as_ref().and_then(|d| d.restart.as_ref());
         let running = match restart {
             Some(DeployRestart::WhenChanged(paths)) => {
@@ -428,8 +441,7 @@ impl DeployCoordinator {
                 fs::create_dir_all(parent)?;
             }
             commands
-                .run(
-                    "git",
+                .git(
                     &[
                         "clone".into(),
                         "--branch".into(),
@@ -442,25 +454,28 @@ impl DeployCoordinator {
                 )
                 .await?;
         }
+        // Keep fetch from leaving a detached maintenance process in the checkout.
         commands
-            .run(
-                "git",
-                &["fetch".into(), "origin".into(), source.branch.clone()],
+            .git(
+                &[
+                    "fetch".into(),
+                    "--no-auto-gc".into(),
+                    "origin".into(),
+                    source.branch.clone(),
+                ],
                 Some(&directory),
                 Some(TRANSFER_TIMEOUT),
             )
             .await?;
         commands
-            .run(
-                "git",
+            .git(
                 &["checkout".into(), source.branch.clone()],
                 Some(&directory),
                 None,
             )
             .await?;
         commands
-            .run(
-                "git",
+            .git(
                 &["reset".into(), "--hard".into(), commit.into()],
                 Some(&directory),
                 None,
@@ -468,14 +483,7 @@ impl DeployCoordinator {
             .await?;
         if let Some(deploy) = &service.deploy {
             for hook in deploy.before.iter().chain(deploy.build.iter()) {
-                commands
-                    .run(
-                        "/bin/sh",
-                        &["-lc".into(), hook.clone()],
-                        Some(&directory),
-                        None,
-                    )
-                    .await?;
+                commands.hook(hook, &directory).await?;
             }
         }
         Ok(PreparedDeployment { directory, running })
@@ -694,24 +702,136 @@ struct BuildCommands<'a> {
 }
 
 impl BuildCommands<'_> {
+    async fn git(
+        &self,
+        args: &[String],
+        cwd: Option<&Path>,
+        timeout: Option<Duration>,
+    ) -> Result<()> {
+        // Git must finish its transaction before supersession can take effect.
+        self.run("git", args, cwd, timeout, None).await
+    }
+
+    async fn hook(&self, hook: &str, cwd: &Path) -> Result<()> {
+        self.run(
+            "/bin/sh",
+            &["-lc".into(), hook.into()],
+            Some(cwd),
+            None,
+            Some(self.superseded),
+        )
+        .await
+    }
+
+    fn check_current(&self) -> Result<()> {
+        if self.superseded.borrow().is_some() {
+            bail!("deployment superseded");
+        }
+        Ok(())
+    }
+
     async fn run(
         &self,
         program: &str,
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
+        cancellation: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<()> {
-        if self.superseded.borrow().is_some() {
-            bail!("deployment superseded");
-        }
+        self.check_current()?;
         write_log(self.log, format!("$ {program} {}", args.join(" ")))?;
         let output = self
             .runner
             .clone()
-            .run_for_deploy(program, args, cwd, timeout, self.superseded)
+            .run_for_deploy(program, args, cwd, timeout, cancellation)
             .await?;
         log_output(self.log, &output)
     }
+}
+
+fn remove_stale_git_locks(git_path: &Path, log: &Arc<StdMutex<fs::File>>) -> Result<()> {
+    let Some(git) = open_git_directory(CWD, git_path)
+        .with_context(|| format!("open {} for lock cleanup", git_path.display()))?
+    else {
+        return Ok(());
+    };
+    for name in [
+        "index.lock",
+        "HEAD.lock",
+        "ORIG_HEAD.lock",
+        "FETCH_HEAD.lock",
+        "packed-refs.lock",
+        "shallow.lock",
+        "config.lock",
+    ] {
+        remove_git_lock(&git, git_path, OsStr::new(name), log)?;
+    }
+    if let Some(refs) = open_git_directory(&git, "refs")? {
+        remove_ref_locks(&refs, &git_path.join("refs"), log)?;
+    }
+    if let Some(logs) = open_git_directory(&git, "logs")? {
+        let logs_path = git_path.join("logs");
+        remove_git_lock(&logs, &logs_path, OsStr::new("HEAD.lock"), log)?;
+        if let Some(refs) = open_git_directory(&logs, "refs")? {
+            remove_ref_locks(&refs, &logs_path.join("refs"), log)?;
+        }
+    }
+    Ok(())
+}
+
+// Open .git and each descendant directory without following symlinks.
+fn open_git_directory(
+    parent: impl AsFd,
+    name: impl rustix::path::Arg,
+) -> rustix::io::Result<Option<OwnedFd>> {
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(directory) => Ok(Some(directory)),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_ref_locks(dir: &OwnedFd, path: &Path, log: &Arc<StdMutex<fs::File>>) -> Result<()> {
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name);
+        if name.as_bytes().ends_with(b".lock") {
+            remove_git_lock(dir, path, name, log)?;
+        } else if let Some(child) = open_git_directory(dir, name)? {
+            remove_ref_locks(&child, &path.join(name), log)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_git_lock(
+    dir: &OwnedFd,
+    path: &Path,
+    name: &OsStr,
+    log: &Arc<StdMutex<fs::File>>,
+) -> Result<()> {
+    let stat = match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(()),
+        result => result.with_context(|| format!("inspect {}", path.join(name).display()))?,
+    };
+    if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+        unlinkat(dir, name, AtFlags::empty())
+            .with_context(|| format!("remove stale Git lock {}", path.join(name).display()))?;
+        write_log(
+            log,
+            format!("removed stale Git lock {}", path.join(name).display()),
+        )?;
+    }
+    Ok(())
 }
 
 fn log_output(log: &Arc<StdMutex<fs::File>>, output: &CommandOutput) -> Result<()> {

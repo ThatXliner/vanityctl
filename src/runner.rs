@@ -42,7 +42,7 @@ pub trait CommandRunner: Send + Sync + 'static {
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
-        _superseded: &watch::Receiver<Option<String>>,
+        _superseded: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<CommandOutput> {
         let (program, args, cwd) = (program.to_owned(), args.to_vec(), cwd.map(Path::to_owned));
         tokio::task::spawn_blocking(move || match timeout {
@@ -146,10 +146,13 @@ impl CommandRunner for SystemRunner {
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
-        superseded: &watch::Receiver<Option<String>>,
+        superseded: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<CommandOutput> {
-        let mut superseded = superseded.clone();
-        if superseded.borrow().is_some() {
+        let mut superseded = superseded.cloned();
+        if superseded
+            .as_ref()
+            .is_some_and(|signal| signal.borrow().is_some())
+        {
             bail!("deployment superseded");
         }
         let mut command = tokio::process::Command::new(program);
@@ -180,9 +183,17 @@ impl CommandRunner for SystemRunner {
                 None => pending().await,
             }
         };
+        let cancellation = async {
+            match &mut superseded {
+                Some(signal) => {
+                    let _ = signal.wait_for(Option::is_some).await;
+                }
+                None => pending().await,
+            }
+        };
         let interrupted = tokio::select! {
             biased;
-            _ = superseded.wait_for(Option::is_some) => anyhow!("deployment superseded"),
+            _ = cancellation => anyhow!("deployment superseded"),
             _ = deadline => anyhow!(
                 "{} {} timed out after {}s",
                 program, args.join(" "), timeout.unwrap().as_secs()
