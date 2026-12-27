@@ -29,7 +29,7 @@ pub struct Manager {
     runner: SharedRunner,
     backends: BackendSet,
     state: Arc<StateStore>,
-    deployer: DeployCoordinator,
+    deployer: Arc<DeployCoordinator>,
     dns: DnsReconciler,
     system: Mutex<System>,
 }
@@ -91,7 +91,11 @@ impl Manager {
         let state = Arc::new(StateStore::load(&paths)?);
         Ok(Self {
             backends: BackendSet::new(runner.clone(), paths.clone()),
-            deployer: DeployCoordinator::new(runner.clone(), state.clone(), paths.clone()),
+            deployer: Arc::new(DeployCoordinator::new(
+                runner.clone(),
+                state.clone(),
+                paths.clone(),
+            )),
             dns: DnsReconciler::new(state.clone()),
             system: Mutex::new(System::new_all()),
             paths,
@@ -565,14 +569,9 @@ impl Manager {
     }
     pub async fn deploy(&self, name: &str, trigger: &str, retry: bool) -> Result<DeploymentRecord> {
         let service = self.service(name)?;
+        let backend = self.backends.shared(&service.kind);
         self.deployer
-            .deploy(
-                name,
-                &service,
-                self.backends.get(&service.kind),
-                trigger,
-                retry,
-            )
+            .deploy(name, service, backend, trigger, retry)
             .await
     }
     pub fn deployment_history(&self, name: &str) -> Result<Vec<DeploymentRecord>> {
@@ -1018,13 +1017,8 @@ impl Manager {
         if !auto_deploys(&current, state) {
             return Ok(());
         }
-        let remote = self.deployer.remote_commit(&current)?;
-        let local = state.and_then(|s| s.deployment.deployed_commit.as_deref());
-        let failed = state.and_then(|s| s.failed_commit.as_deref());
-        if local != Some(&remote) && failed != Some(&remote) {
-            self.deploy(name, "git-poll", false).await?;
-        }
-        Ok(())
+        let backend = self.backends.shared(&current.kind);
+        self.deployer.poll(name, current, backend).await
     }
 
     pub fn start_dns_reconciler(self: &Arc<Self>) -> Result<()> {

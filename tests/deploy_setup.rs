@@ -453,7 +453,7 @@ struct ProcessRepo {
     _dir: TempDir,
     repo: PathBuf,
     service: Service,
-    coordinator: DeployCoordinator,
+    coordinator: Arc<DeployCoordinator>,
 }
 
 impl ProcessRepo {
@@ -471,7 +471,7 @@ impl ProcessRepo {
         ))
         .unwrap();
         let state = Arc::new(StateStore::load(&paths).unwrap());
-        let coordinator = DeployCoordinator::new(Arc::new(SystemRunner), state, paths);
+        let coordinator = Arc::new(DeployCoordinator::new(Arc::new(SystemRunner), state, paths));
         Self {
             _dir: dir,
             repo,
@@ -499,9 +499,15 @@ impl ProcessRepo {
             ],
         );
     }
-    async fn deploy(&self, backend: &RestartCounter, retry: bool) -> Result<()> {
+    async fn deploy(&self, backend: &Arc<RestartCounter>, retry: bool) -> Result<()> {
         self.coordinator
-            .deploy("game", &self.service, backend, "manual", retry)
+            .deploy(
+                "game",
+                self.service.clone(),
+                backend.clone(),
+                "manual",
+                retry,
+            )
             .await
             .map(|_| ())
     }
@@ -510,7 +516,7 @@ impl ProcessRepo {
 /// Deploys a process service twice from a real local repo and counts restarts.
 async fn restarts_over_two_deploys(restart: &str, second_commit: &[(&str, &str)]) -> usize {
     let repo = ProcessRepo::new(restart);
-    let backend = RestartCounter::new(0);
+    let backend = Arc::new(RestartCounter::new(0));
     repo.deploy(&backend, false).await.unwrap();
     assert_eq!(backend.count(), 1, "first deploy creates the watched files");
     repo.commit(second_commit);
@@ -521,7 +527,7 @@ async fn restarts_over_two_deploys(restart: &str, second_commit: &[(&str, &str)]
 #[tokio::test]
 async fn a_failed_restart_is_retried_on_the_next_deploy() {
     let repo = ProcessRepo::new("{ when-changed: [server] }");
-    let backend = RestartCounter::new(0);
+    let backend = Arc::new(RestartCounter::new(0));
     repo.deploy(&backend, false).await.unwrap();
     repo.commit(&[("server/main.js", "v2")]);
     backend.failures_left.store(1, Ordering::SeqCst);

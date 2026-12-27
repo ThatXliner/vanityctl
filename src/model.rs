@@ -413,6 +413,8 @@ pub struct DeploymentRecord {
     pub status: String,
     pub log_file: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
