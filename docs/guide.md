@@ -417,23 +417,21 @@ vanityctl deploy logs billion
 vanityctl deploy auto-disable billion
 ```
 
-Polling uses `git ls-remote` and continues during a deploy. When a poll or a
-manual deploy sees a newer branch tip, hostd stops any running `before` or
-`build` hook and its process group. If a Git command is running, hostd lets it
-finish or reach its timeout, then skips the remaining build steps. Once
-workload reconciliation begins, it finishes publishing, including any restart
-and `after` hooks, before the next deploy starts. hostd keeps only the latest
-pending commit for each service.
+Polling uses `git ls-remote` and continues during a deploy. A deploy that has
+started always runs to completion, including any restart and `after` hooks.
+Newer commits seen meanwhile wait in a single pending slot that holds only the
+latest one. When the running deploy finishes, hostd looks up the branch again
+and deploys its tip, skipping the commits in between. The live service is at
+most one build behind the branch, however often it is pushed. A manual
+`vanityctl deploy` that has to wait deploys the tip at the time it starts and
+reports that deploy's result.
 
 Before updating the checkout, hostd removes and logs stale lock files in its
 `.git` directory that a timeout or crash may have left behind. The deploy
 directory belongs to vanityctl. During a deploy, run manual Git commands in a
 separate checkout so hostd can safely clean up these locks.
 
-Deploy history records the stopped deploy as `superseded`, with the replacement
-commit in `supersededBy` and in the log. Status shows the latest completed
-deploy's outcome. A superseded commit remains eligible for deployment. A
-failed commit requires `--retry` or a newer push. If the remote lookup fails,
+Status shows the latest completed deploy's outcome. A failed commit requires `--retry` or a newer push. If the remote lookup fails,
 hostd logs an event and tries again on the next poll.
 
 hostd runs Git without a terminal. Once the checkout exists, `git ls-remote`
