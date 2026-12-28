@@ -19,7 +19,7 @@ use rustix::{
     io::Errno,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -44,16 +44,13 @@ struct DeployQueue {
     work: StdMutex<DeployWork>,
 }
 
+/// A started deploy always runs to completion. Newer commits wait in a single
+/// pending slot, so the live site is at most one build behind the branch.
 #[derive(Default)]
 struct DeployWork {
-    active: Option<ActiveDeployment>,
+    // Commit of the deploy that is running, if any.
+    active: Option<String>,
     pending: Option<DeployRequest>,
-}
-
-struct ActiveDeployment {
-    commit: String,
-    // Taken at the publish cutoff under the same lock used to supersede.
-    supersede: Option<watch::Sender<Option<String>>>,
 }
 
 type DeployReply = oneshot::Sender<Result<DeploymentRecord, String>>;
@@ -154,59 +151,41 @@ impl DeployCoordinator {
 
         let mut work = queue.work.lock().unwrap();
         let start_worker = work.active.is_none() && work.pending.is_none();
-        if let Some(active) = &work.active
-            && commit != active.commit
-            && let Some(supersede) = &active.supersede
-        {
-            supersede.send_if_modified(|replacement| {
-                if replacement.is_some() {
-                    return false;
-                }
-                *replacement = Some(commit.clone());
-                true
-            });
-        }
-
-        if let Some(pending) = &mut work.pending
-            && commit == pending.commit
-        {
-            if let Some(reply) = reply {
-                if pending.replies.is_empty() {
-                    pending.trigger = trigger.into();
-                    pending.service = service;
-                    pending.backend = backend;
-                }
-                pending.retry |= retry;
-                pending.replies.push(reply);
-            }
-            return Ok(());
-        }
-        if let Some(skipped) = work.pending.take() {
-            for reply in skipped.replies {
-                let _ = reply.send(Err(format!(
-                    "commit {} was superseded by {commit} before deployment started",
-                    short(&skipped.commit)
-                )));
-            }
-        }
+        // A poll that sees the running commit has nothing newer to queue.
         if reply.is_none()
-            && let Some(active) = &work.active
-            && commit == active.commit
-            && active
-                .supersede
+            && work.active.as_ref() == Some(&commit)
+            && work
+                .pending
                 .as_ref()
-                .is_none_or(|sender| sender.borrow().is_none())
+                .is_none_or(|pending| pending.replies.is_empty())
         {
+            work.pending = None;
             return Ok(());
         }
-        work.pending = Some(DeployRequest {
-            service,
-            backend,
-            commit,
-            trigger: trigger.into(),
-            retry,
-            replies: reply.into_iter().collect(),
-        });
+        match &mut work.pending {
+            // Only the newest commit waits. Callers who asked for an older
+            // one get the newest commit's result instead.
+            Some(pending) => {
+                if reply.is_some() || pending.replies.is_empty() {
+                    pending.trigger = trigger.into();
+                }
+                pending.service = service;
+                pending.backend = backend;
+                pending.commit = commit;
+                pending.retry |= retry;
+                pending.replies.extend(reply);
+            }
+            None => {
+                work.pending = Some(DeployRequest {
+                    service,
+                    backend,
+                    commit,
+                    trigger: trigger.into(),
+                    retry,
+                    replies: reply.into_iter().collect(),
+                });
+            }
+        }
         drop(work);
         if start_worker {
             let coordinator = self.clone();
@@ -218,19 +197,20 @@ impl DeployCoordinator {
     }
 
     async fn run_queued(self: &Arc<Self>, name: &str, queue: &DeployQueue) {
+        let mut deployed_since_lookup = false;
         loop {
-            let (request, superseded) = {
+            if deployed_since_lookup {
+                self.refresh_pending(name, queue).await;
+            }
+            deployed_since_lookup = false;
+            let request = {
                 let mut work = queue.work.lock().unwrap();
                 let Some(request) = work.pending.take() else {
                     work.active = None;
                     return;
                 };
-                let (supersede, superseded) = watch::channel(None);
-                work.active = Some(ActiveDeployment {
-                    commit: request.commit.clone(),
-                    supersede: Some(supersede),
-                });
-                (request, superseded)
+                work.active = Some(request.commit.clone());
+                request
             };
 
             let state = self.state.snapshot();
@@ -248,8 +228,8 @@ impl DeployCoordinator {
                     short(&request.commit)
                 ))
             } else {
-                self.run_deployment(name, queue, &request, &superseded)
-                    .await
+                deployed_since_lookup = true;
+                self.run_deployment(name, &request).await
             };
             if automatic && let Err(error) = &result {
                 let _ = self.state.event(
@@ -269,12 +249,45 @@ impl DeployCoordinator {
         }
     }
 
+    /// A deploy can take minutes. Look up the branch again before starting
+    /// the next one, so it builds the tip rather than the last poll's commit.
+    async fn refresh_pending(self: &Arc<Self>, name: &str, queue: &DeployQueue) {
+        let _lookup = queue.lookup.lock().await;
+        let Some(service) = queue
+            .work
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .map(|pending| pending.service.clone())
+        else {
+            return;
+        };
+        let coordinator = self.clone();
+        let lookup = tokio::task::spawn_blocking(move || coordinator.remote_commit(&service))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+        match lookup {
+            Ok(commit) => {
+                if let Some(pending) = &mut queue.work.lock().unwrap().pending {
+                    pending.commit = commit;
+                }
+            }
+            Err(error) => {
+                let _ = self.state.event(
+                    "deployment",
+                    Some(name),
+                    format!("remote lookup failed; deploying the last polled commit: {error:#}"),
+                );
+            }
+        }
+    }
+
     async fn run_deployment(
         self: &Arc<Self>,
         name: &str,
-        queue: &DeployQueue,
         request: &DeployRequest,
-        superseded: &watch::Receiver<Option<String>>,
     ) -> Result<DeploymentRecord> {
         let DeployRequest {
             service,
@@ -311,16 +324,10 @@ impl DeployCoordinator {
         let commands = BuildCommands {
             runner: &self.runner,
             log: &log,
-            superseded,
         };
         let prepared = self.prepare(name, service, commit, &commands).await;
-        let superseded_by = {
-            let mut work = queue.work.lock().unwrap();
-            let sender = work.active.as_mut().unwrap().supersede.take().unwrap();
-            sender.borrow().clone()
-        };
         let result = match prepared {
-            Ok(prepared) if superseded_by.is_none() => {
+            Ok(prepared) => {
                 // Backend reconcile and restart can invoke blocking system commands.
                 let runtime = tokio::runtime::Handle::current();
                 let coordinator = self.clone();
@@ -343,13 +350,9 @@ impl DeployCoordinator {
                 .context("publish worker stopped")
                 .and_then(|result| result)
             }
-            Ok(_) => Ok(()),
             Err(error) => Err(error),
         };
-        let status = if let Some(replacement) = &superseded_by {
-            write_log(&log, format!("superseded by {replacement}"))?;
-            "superseded"
-        } else if let Err(error) = &result {
+        let status = if let Err(error) = &result {
             write_log(&log, format!("ERROR: {error:#}"))?;
             "failed"
         } else {
@@ -366,12 +369,7 @@ impl DeployCoordinator {
             duration_ms: started.elapsed().as_millis() as u64,
             status: status.into(),
             log_file: log_path.display().to_string(),
-            error: result
-                .as_ref()
-                .err()
-                .filter(|_| superseded_by.is_none())
-                .map(|e| format!("{e:#}")),
-            superseded_by: superseded_by.clone(),
+            error: result.as_ref().err().map(|e| format!("{e:#}")),
         };
         self.state.update(|state| {
             let svc = state.services.entry(name.into()).or_default();
@@ -379,17 +377,14 @@ impl DeployCoordinator {
                 .auto_deploy_override
                 .unwrap_or_else(|| service.deploy.as_ref().map(|d| d.auto).unwrap_or(false));
             svc.deployment.branch = source.branch.clone();
-            svc.deployment.remote_commit =
-                Some(superseded_by.clone().unwrap_or_else(|| commit.clone()));
+            svc.deployment.remote_commit = Some(commit.clone());
             svc.deployment.last_deployment = Some(record.finished_at);
             svc.deployment.status = Some(status.into());
-            match status {
-                "success" => {
-                    svc.deployment.deployed_commit = Some(commit.clone());
-                    svc.failed_commit = None;
-                }
-                "failed" => svc.failed_commit = Some(commit.clone()),
-                _ => {}
+            if result.is_ok() {
+                svc.deployment.deployed_commit = Some(commit.clone());
+                svc.failed_commit = None;
+            } else {
+                svc.failed_commit = Some(commit.clone());
             }
             svc.deployments.push(record.clone());
         })?;
@@ -398,11 +393,7 @@ impl DeployCoordinator {
             Some(name),
             format!("deployment {status} ({})", short(commit)),
         )?;
-        if superseded_by.is_some() {
-            Ok(record)
-        } else {
-            result.map(|_| record)
-        }
+        result.map(|_| record)
     }
 
     async fn prepare(
@@ -419,7 +410,6 @@ impl DeployCoordinator {
                 .as_deref()
                 .context("Git-backed service requires directory")?,
         )?;
-        commands.check_current()?;
         let git_path = directory.join(".git");
         let log = commands.log.clone();
         tokio::task::spawn_blocking(move || remove_stale_git_locks(&git_path, &log)).await??;
@@ -698,7 +688,6 @@ fn run_logged(
 struct BuildCommands<'a> {
     runner: &'a SharedRunner,
     log: &'a Arc<StdMutex<fs::File>>,
-    superseded: &'a watch::Receiver<Option<String>>,
 }
 
 impl BuildCommands<'_> {
@@ -708,26 +697,12 @@ impl BuildCommands<'_> {
         cwd: Option<&Path>,
         timeout: Option<Duration>,
     ) -> Result<()> {
-        // Git must finish its transaction before supersession can take effect.
-        self.run("git", args, cwd, timeout, None).await
+        self.run("git", args, cwd, timeout).await
     }
 
     async fn hook(&self, hook: &str, cwd: &Path) -> Result<()> {
-        self.run(
-            "/bin/sh",
-            &["-lc".into(), hook.into()],
-            Some(cwd),
-            None,
-            Some(self.superseded),
-        )
-        .await
-    }
-
-    fn check_current(&self) -> Result<()> {
-        if self.superseded.borrow().is_some() {
-            bail!("deployment superseded");
-        }
-        Ok(())
+        self.run("/bin/sh", &["-lc".into(), hook.into()], Some(cwd), None)
+            .await
     }
 
     async fn run(
@@ -736,14 +711,12 @@ impl BuildCommands<'_> {
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
-        cancellation: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<()> {
-        self.check_current()?;
         write_log(self.log, format!("$ {program} {}", args.join(" ")))?;
         let output = self
             .runner
             .clone()
-            .run_for_deploy(program, args, cwd, timeout, cancellation)
+            .run_for_deploy(program, args, cwd, timeout)
             .await?;
         log_output(self.log, &output)
     }

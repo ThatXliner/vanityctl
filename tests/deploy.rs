@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tempfile::tempdir;
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use vanityctl::{
     ConfigPaths, Manager,
     backend::Backend,
@@ -141,7 +141,6 @@ async fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
 struct HookRunner {
     recording: RecordingRunner,
     system: Arc<SystemRunner>,
-    fake_fetch: Option<&'static str>,
 }
 
 #[async_trait]
@@ -156,27 +155,11 @@ impl CommandRunner for HookRunner {
         args: &[String],
         cwd: Option<&Path>,
         timeout: Option<Duration>,
-        superseded: Option<&watch::Receiver<Option<String>>>,
     ) -> Result<CommandOutput> {
-        if program == "git"
-            && args.first().is_some_and(|arg| arg == "fetch")
-            && let Some(script) = self.fake_fetch
-        {
-            self.run(program, args, cwd)?;
+        if program == "/bin/sh" {
             self.system
                 .clone()
-                .run_for_deploy(
-                    "/bin/sh",
-                    &["-c".into(), script.into()],
-                    cwd,
-                    timeout,
-                    superseded,
-                )
-                .await
-        } else if program == "/bin/sh" {
-            self.system
-                .clone()
-                .run_for_deploy(program, args, cwd, timeout, superseded)
+                .run_for_deploy(program, args, cwd, timeout)
                 .await
         } else {
             self.run(program, args, cwd)
@@ -184,19 +167,8 @@ impl CommandRunner for HookRunner {
     }
 }
 
-fn is_running(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .unwrap();
-    output.status.success()
-        && !String::from_utf8_lossy(&output.stdout)
-            .trim_start()
-            .starts_with('Z')
-}
-
 #[tokio::test]
-async fn polling_supersedes_a_running_build_and_kills_its_children() {
+async fn a_started_build_finishes_and_then_the_branch_tip_deploys() {
     let dir = tempdir().unwrap();
     let paths = ConfigPaths::from_root(dir.path());
     let checkout = dir.path().join("checkout");
@@ -205,19 +177,17 @@ async fn polling_supersedes_a_running_build_and_kills_its_children() {
         "version: 1\nservices:\n  web:\n    type: docker\n    image: example:test\n    directory: {}\n    source: {{ type: git, repo: 'git@example.invalid/repo.git' }}\n    deploy:\n      auto: true\n      trigger: {{ type: poll, interval: 1s }}\n      build: ['sh ./build.sh']\n",
         checkout.display()
     )).unwrap();
+    // Each build records that it started, then waits for its own release.
     fs::write(
         checkout.join("build.sh"),
         r#"
-if [ -f child.pid ]; then
-    for i in $(seq 1 300); do
-        [ ! -f finish-build ] || exit 0
-        sleep 0.05
-    done
-    exit 1
-fi
-(trap '' TERM; exec /bin/sleep 15) &
-printf '%s\n' "$!" > child.pid
-wait
+n=$(ls started-* 2>/dev/null | wc -l | tr -d ' ')
+touch "started-$n"
+for i in $(seq 1 300); do
+    [ ! -f "finish-$n" ] || exit 0
+    sleep 0.05
+done
+exit 1
 "#,
     )
     .unwrap();
@@ -225,134 +195,116 @@ wait
     let first = set_remote(&runner.recording, "a");
     let manager = Arc::new(Manager::new(paths.clone(), runner.clone()).unwrap());
     manager.start_auto_deployers().unwrap();
-
-    let child: u32 = wait_for(|| {
-        fs::read_to_string(checkout.join("child.pid"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-    })
-    .await;
+    wait_for(|| checkout.join("started-0").exists().then_some(())).await;
     // On the single-threaded test runtime these queries must work during the hook.
     assert!(manager.deployment_history("web").unwrap().is_empty());
     manager.status("web").await.unwrap();
-    assert!(is_running(child));
 
-    let second = set_remote(&runner.recording, "b");
-    let cancelled = wait_for(|| {
-        manager
-            .deployment_history("web")
-            .unwrap()
-            .into_iter()
-            .next()
-    })
-    .await;
-    assert_eq!(cancelled.commit.as_deref(), Some(first.as_str()));
-    assert_eq!(cancelled.status, "superseded");
-    assert_eq!(cancelled.superseded_by.as_deref(), Some(second.as_str()));
-    assert!(cancelled.error.is_none());
-    assert!(
-        manager
-            .deployment_log("web", Some(&cancelled.id))
-            .unwrap()
-            .contains(&second)
-    );
-    assert_eq!(
-        manager
-            .status("web")
-            .await
-            .unwrap()
-            .deployment
-            .unwrap()
-            .status
-            .as_deref(),
-        Some("superseded")
-    );
-    let state = StateStore::load(&paths).unwrap().snapshot();
-    assert!(state.services["web"].failed_commit.is_none());
-    assert!(state.services["web"].deployment.deployed_commit.is_none());
-    wait_for(|| (!is_running(child)).then_some(())).await;
+    // Newer pushes during the build wait for it instead of stopping it.
+    let skipped = set_remote(&runner.recording, "b");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let latest = set_remote(&runner.recording, "c");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(manager.deployment_history("web").unwrap().is_empty());
+    assert!(!checkout.join("started-1").exists());
 
-    fs::write(checkout.join("finish-build"), "").unwrap();
+    fs::write(checkout.join("finish-0"), "").unwrap();
+    wait_for(|| checkout.join("started-1").exists().then_some(())).await;
+    fs::write(checkout.join("finish-1"), "").unwrap();
     let history = wait_for(|| {
         let history = manager.deployment_history("web").unwrap();
         (history.len() == 2).then_some(history)
     })
     .await;
-    assert_eq!(history[1].commit.as_deref(), Some(second.as_str()));
-    assert_eq!(history[1].trigger, "git-poll");
-    assert_eq!(history[1].status, "success");
+    assert_eq!(history[0].commit.as_deref(), Some(first.as_str()));
+    assert_eq!(history[1].commit.as_deref(), Some(latest.as_str()));
+    assert!(history.iter().all(|entry| entry.status == "success"));
+    let calls = runner.recording.calls.lock().unwrap();
+    assert!(!calls.iter().any(|(_, args)| args.contains(&skipped)));
 }
 
 #[tokio::test]
-async fn superseding_during_git_waits_for_the_current_step() {
-    let (_dir, paths, service, _, state) = fixture();
-    let checkout = PathBuf::from(service.directory.as_ref().unwrap());
-    let runner = Arc::new(HookRunner {
-        fake_fetch: Some(
-            r#"
-[ ! -f fetch-started ] || exit 0
-touch fetch-started
-for i in $(seq 1 200); do
-    if [ -f release-fetch ]; then
-        touch fetch-finished
-        exit 0
-    fi
-    sleep 0.05
-done
-exit 1
-"#,
-        ),
-        ..HookRunner::default()
-    });
-    let first = set_remote(&runner.recording, "a");
+async fn the_next_deploy_starts_from_the_tip_not_the_last_poll() {
+    let (_dir, paths, service, runner, state) = fixture();
     let coordinator = Arc::new(DeployCoordinator::new(runner.clone(), state.clone(), paths));
-    let backend = Arc::new(MockBackend::new(false));
+    let backend = Arc::new(MockBackend {
+        publish_gate: Some((Notify::new(), Notify::new())),
+        ..MockBackend::new(false)
+    });
+    let (entered, release) = backend.publish_gate.as_ref().unwrap();
     coordinator
         .poll("web", service.clone(), backend.clone())
         .await
         .unwrap();
-    wait_for(|| checkout.join("fetch-started").exists().then_some(())).await;
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
 
-    let latest = set_remote(&runner.recording, "b");
+    let polled = set_remote(&runner, "b");
     coordinator
         .poll("web", service, backend.clone())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let during_fetch = state.snapshot();
-    fs::write(checkout.join("release-fetch"), "").unwrap();
-    assert!(
-        during_fetch
-            .services
-            .get("web")
-            .is_none_or(|svc| svc.deployments.is_empty())
-    );
+    // Pushed after the last poll, before the running deploy finishes.
+    let tip = set_remote(&runner, "c");
+    release.notify_one();
 
     let history = wait_for(|| {
-        let state = state.snapshot();
-        let history = &state.services.get("web")?.deployments;
+        let snapshot = state.snapshot();
+        let history = &snapshot.services.get("web")?.deployments;
         (history.len() == 2).then(|| history.clone())
     })
     .await;
-    assert!(
-        checkout.join("fetch-finished").exists(),
-        "the first fetch must finish"
-    );
-    assert_eq!(history[0].commit.as_deref(), Some(first.as_str()));
-    assert_eq!(history[0].status, "superseded");
-    assert_eq!(history[1].commit.as_deref(), Some(latest.as_str()));
-    assert_eq!(history[1].status, "success");
-    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
-    let calls = runner.recording.calls.lock().unwrap();
-    assert_eq!(
+    assert_eq!(history[1].commit.as_deref(), Some(tip.as_str()));
+    assert!(history.iter().all(|entry| entry.status == "success"));
+    let calls = runner.calls.lock().unwrap();
+    assert!(!calls.iter().any(|(_, args)| args.contains(&polled)));
+}
+
+#[tokio::test]
+async fn a_manual_deploy_waiting_behind_a_build_gets_the_newest_commit() {
+    let (_dir, paths, service, runner, state) = fixture();
+    let coordinator = Arc::new(DeployCoordinator::new(runner.clone(), state.clone(), paths));
+    let backend = Arc::new(MockBackend {
+        publish_gate: Some((Notify::new(), Notify::new())),
+        ..MockBackend::new(false)
+    });
+    let (entered, release) = backend.publish_gate.as_ref().unwrap();
+    coordinator
+        .poll("web", service.clone(), backend.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+
+    set_remote(&runner, "b");
+    let lookups = || {
+        let calls = runner.calls.lock().unwrap();
         calls
             .iter()
-            .filter(|(_, args)| args[0] == "checkout")
-            .count(),
-        1
-    );
+            .filter(|(_, args)| args.iter().any(|arg| arg == "ls-remote"))
+            .count()
+    };
+    let before = lookups();
+    let manual = {
+        let (c, s, b) = (coordinator.clone(), service.clone(), backend.clone());
+        tokio::spawn(async move { c.deploy("web", s, b, "manual", false).await })
+    };
+    wait_for(|| (lookups() > before).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let newest = set_remote(&runner, "c");
+    coordinator
+        .poll("web", service, backend.clone())
+        .await
+        .unwrap();
+    release.notify_one();
+
+    let record = manual.await.unwrap().unwrap();
+    assert_eq!(record.commit.as_deref(), Some(newest.as_str()));
+    assert_eq!(record.trigger, "manual");
+    assert_eq!(record.status, "success");
+    assert_eq!(state.snapshot().services["web"].deployments.len(), 2);
 }
 
 #[tokio::test]

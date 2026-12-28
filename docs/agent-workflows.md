@@ -87,7 +87,7 @@ has the full flag list and a native-process example.
 
 Don't write a watcher script, a launchd job, a cron entry or a second clone to
 deploy a registered service. vanityctl already polls, keeps one checkout per
-service, supersedes stale builds and serializes publishing. If
+service, finishes each build, then deploys the branch tip. If
 `handRolledDeployers` or `doctor` reports an existing loop, plan its replacement
 with `deploy init`, confirm the first built-in deploy, then remove the loop.
 
